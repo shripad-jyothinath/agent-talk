@@ -1,0 +1,5 @@
+/target
+.agent-talk/
+.commandcode/
+*.log
+.env

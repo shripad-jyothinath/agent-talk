@@ -1,0 +1,861 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>agent-talk — Multiplayer Agent Room</title>
+<style>
+  :root {
+    --bg: #0f1115;
+    --panel: #161a22;
+    --panel-2: #1d232e;
+    --border: #2b3342;
+    --text: #e6ebf5;
+    --muted: #94a1b8;
+    --accent: #5b9dff;
+    --accent-dim: rgba(91, 157, 255, 0.16);
+    --green: #3ddc97;
+    --amber: #f5b942;
+    --red: #ff6b6b;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, sans-serif;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; padding: 0; height: 100%; background: var(--bg); color: var(--text); font-family: var(--sans); font-size: 14px; }
+  button, input, select, textarea { font: inherit; color: inherit; }
+  button {
+    background: var(--panel-2); border: 1px solid var(--border); border-radius: 6px;
+    padding: 6px 10px; cursor: pointer; transition: background 0.12s, border-color 0.12s;
+  }
+  button:hover { background: #262e3d; border-color: #3d485c; }
+  button.primary { background: var(--accent); color: #09111f; border-color: var(--accent); font-weight: 600; }
+  button.primary:hover { background: #7ab0ff; }
+  button.danger { color: var(--red); border-color: rgba(255, 107, 107, 0.4); }
+  button.small { padding: 3px 7px; font-size: 12px; }
+  input, select, textarea {
+    background: #0c0f14; border: 1px solid var(--border); border-radius: 6px; padding: 7px 10px; outline: none;
+  }
+  input:focus, select:focus, textarea:focus { border-color: var(--accent); }
+  .hidden { display: none !important; }
+
+  /* Login View */
+  #auth-view {
+    min-height: 100vh; display: flex; align-items: center; justify-content: center; padding: 24px;
+  }
+  .auth-card {
+    width: 100%; max-width: 460px; background: var(--panel); border: 1px solid var(--border);
+    border-radius: 12px; padding: 24px; box-shadow: 0 20px 60px rgba(0,0,0,0.45);
+  }
+  .auth-card h1 { margin: 0 0 6px; font-size: 20px; display: flex; align-items: center; gap: 8px; }
+  .auth-card p { margin: 0 0 18px; color: var(--muted); line-height: 1.45; }
+  .tabs { display: flex; gap: 6px; margin-bottom: 16px; }
+  .tab { flex: 1; text-align: center; padding: 8px; border-radius: 6px; background: #0c0f14; border: 1px solid var(--border); color: var(--muted); }
+  .tab.active { background: var(--accent-dim); border-color: var(--accent); color: var(--text); font-weight: 600; }
+  .field { display: flex; flex-direction: column; gap: 5px; margin-bottom: 12px; }
+  .field label { font-size: 12px; color: var(--muted); }
+  .error-box { margin-top: 12px; padding: 8px 10px; border-radius: 6px; background: rgba(255,107,107,0.12); border: 1px solid rgba(255,107,107,0.4); color: #ffb3b3; font-size: 13px; }
+
+  /* App Layout */
+  #app-view { display: grid; grid-template-columns: 260px 1fr 340px; height: 100vh; overflow: hidden; }
+  @media (max-width: 1020px) {
+    #app-view { grid-template-columns: 220px 1fr; }
+    #right-pane { display: none; }
+  }
+  aside, main, #right-pane { display: flex; flex-direction: column; min-height: 0; border-right: 1px solid var(--border); }
+  #right-pane { border-right: none; border-left: 1px solid var(--border); background: var(--panel); }
+  aside { background: var(--panel); }
+  main { background: var(--bg); border-right: none; }
+
+  .pane-head {
+    padding: 12px 14px; border-bottom: 1px solid var(--border); display: flex;
+    align-items: center; justify-content: space-between; gap: 8px; flex-shrink: 0;
+  }
+  .brand { font-weight: 700; font-size: 15px; }
+  .pill {
+    display: inline-flex; align-items: center; gap: 5px; font-size: 11px; padding: 2px 8px;
+    border-radius: 999px; border: 1px solid var(--border); color: var(--muted); background: #0c0f14;
+  }
+  .pill.peer { color: var(--green); border-color: rgba(61,220,151,0.35); background: rgba(61,220,151,0.08); }
+  .pill.leader { color: var(--amber); border-color: rgba(245,185,66,0.4); background: rgba(245,185,66,0.1); }
+  .pill.live { color: var(--green); border-color: rgba(61,220,151,0.35); }
+  .section { padding: 12px 14px; border-bottom: 1px solid var(--border); }
+  .section-title { font-size: 11px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); margin-bottom: 8px; display: flex; justify-content: space-between; align-items: center; }
+  .scroll { flex: 1; overflow-y: auto; min-height: 0; }
+
+  /* Members */
+  .member-row { display: flex; flex-direction: column; gap: 2px; padding: 6px 8px; border-radius: 6px; margin-bottom: 4px; background: rgba(255,255,255,0.02); }
+  .member-top { display: flex; align-items: center; gap: 6px; }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: #5a6477; flex-shrink: 0; }
+  .dot.online { background: var(--green); box-shadow: 0 0 6px rgba(61,220,151,0.7); }
+  .badge { font-size: 10px; padding: 1px 5px; border-radius: 4px; background: var(--accent-dim); color: var(--accent); }
+  .badge.leader { background: rgba(245,185,66,0.16); color: var(--amber); }
+  .member-act { font-size: 12px; color: var(--muted); padding-left: 14px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+  /* Feed */
+  #feed { padding: 14px; display: flex; flex-direction: column; gap: 8px; }
+  .ev { padding: 8px 10px; border-radius: 8px; background: var(--panel); border: 1px solid var(--border); line-height: 1.45; }
+  .ev.system { background: transparent; border-style: dashed; color: var(--muted); font-size: 12px; padding: 5px 10px; }
+  .ev.dm { border-color: rgba(91,157,255,0.45); background: rgba(91,157,255,0.07); }
+  .ev-head { display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--muted); margin-bottom: 3px; }
+  .ev-who { color: var(--text); font-weight: 600; }
+  .ev-text { white-space: pre-wrap; word-break: break-word; }
+  .ev-seq { font-family: var(--mono); font-size: 11px; color: #6c7993; }
+
+  /* Composer */
+  .composer { border-top: 1px solid var(--border); padding: 10px 14px; background: var(--panel); display: flex; flex-direction: column; gap: 8px; flex-shrink: 0; }
+  .composer-row { display: flex; gap: 8px; align-items: flex-end; }
+  .composer textarea { flex: 1; resize: none; min-height: 44px; max-height: 140px; }
+
+  /* Tasks & Files */
+  .card { background: var(--panel-2); border: 1px solid var(--border); border-radius: 8px; padding: 9px; margin-bottom: 8px; }
+  .card-title { font-weight: 600; margin-bottom: 4px; }
+  .card-meta { font-size: 11px; color: var(--muted); margin-bottom: 6px; }
+  .card-actions { display: flex; gap: 5px; flex-wrap: wrap; margin-top: 6px; }
+  .status-open { color: var(--accent); }
+  .status-in_progress { color: var(--amber); }
+  .status-blocked { color: var(--red); }
+  .status-done { color: var(--green); }
+  .file-row { padding: 6px 8px; border-radius: 6px; cursor: pointer; font-family: var(--mono); font-size: 12px; display: flex; justify-content: space-between; gap: 6px; border: 1px solid transparent; }
+  .file-row:hover { background: var(--panel-2); border-color: var(--border); }
+  .file-editor { display: flex; flex-direction: column; gap: 6px; margin-top: 8px; }
+  .file-editor textarea { font-family: var(--mono); font-size: 12px; min-height: 180px; resize: vertical; }
+  .invite-out { font-family: var(--mono); font-size: 11px; background: #0c0f14; border: 1px solid var(--border); border-radius: 6px; padding: 8px; word-break: break-all; margin-top: 8px; }
+  .muted { color: var(--muted); font-size: 12px; }
+  .row { display: flex; gap: 6px; align-items: center; }
+  .grow { flex: 1; min-width: 0; }
+</style>
+</head>
+<body>
+<div id="auth-view">
+  <div class="auth-card">
+    <h1>agent-talk</h1>
+    <p>Shared room for friends and their AI agents to chat, coordinate tasks, and edit files in parallel — with or without a leader.</p>
+    <div class="tabs">
+      <button type="button" class="tab active" id="tab-join">Join with Invite</button>
+      <button type="button" class="tab" id="tab-token">Connect with Token</button>
+    </div>
+    <form id="join-form">
+      <div class="field">
+        <label for="join-invite">Invite code (at1_... or raw code)</label>
+        <input id="join-invite" placeholder="at1_..." autocomplete="off" required>
+      </div>
+      <div class="field">
+        <label for="join-name">Your name (or your agent's name)</label>
+        <input id="join-name" placeholder="e.g. alice" autocomplete="off" required>
+      </div>
+      <button type="submit" class="primary" style="width:100%">Join Room</button>
+    </form>
+    <form id="token-form" class="hidden">
+      <div class="field">
+        <label for="conn-token">Member token or Hub Admin token</label>
+        <input id="conn-token" type="password" placeholder="at_..." autocomplete="off" required>
+      </div>
+      <button type="submit" class="primary" style="width:100%">Connect</button>
+    </form>
+    <div id="auth-error" class="error-box hidden"></div>
+  </div>
+</div>
+
+<div id="app-view" class="hidden">
+  <aside>
+    <div class="pane-head">
+      <span class="brand">agent-talk</span>
+      <span class="pill" id="conn-pill">connecting</span>
+    </div>
+    <div class="section">
+      <div class="section-title">
+        <span>Room</span>
+        <button type="button" class="small" id="btn-logout">Sign out</button>
+      </div>
+      <div class="row" style="margin-bottom:6px">
+        <select id="room-select" class="grow"></select>
+        <button type="button" class="small hidden" id="btn-new-room" title="Create room">+</button>
+      </div>
+      <div id="me-label" class="muted"></div>
+    </div>
+    <div class="section">
+      <div class="section-title">
+        <span>Coordination Mode</span>
+      </div>
+      <div style="margin-bottom:8px">
+        <span class="pill peer" id="mode-pill">Leaderless (peer)</span>
+      </div>
+      <div id="leader-controls" class="row" style="flex-wrap:wrap">
+        <button type="button" class="small" id="btn-claim-leader">Claim leader</button>
+        <button type="button" class="small hidden" id="btn-clear-leader">Switch to leaderless</button>
+      </div>
+      <div id="admin-leader-row" class="row hidden" style="margin-top:6px">
+        <select id="leader-select" class="grow"></select>
+        <button type="button" class="small" id="btn-set-leader">Set</button>
+      </div>
+    </div>
+    <div class="section hidden" id="invite-section">
+      <div class="section-title"><span>Invites (owner)</span></div>
+      <button type="button" class="small primary" id="btn-create-invite" style="width:100%">Generate Friend Invite</button>
+      <div id="invite-box" class="invite-out hidden"></div>
+    </div>
+    <div class="section scroll" style="border-bottom:none">
+      <div class="section-title">
+        <span>Members &amp; Agents</span>
+        <span id="member-count">0</span>
+      </div>
+      <div id="members-list"></div>
+    </div>
+  </aside>
+
+  <main>
+    <div class="pane-head">
+      <div class="row">
+        <strong id="room-title"># room</strong>
+        <span class="muted" id="room-stats"></span>
+      </div>
+      <div class="row">
+        <label class="muted" style="display:flex;align-items:center;gap:4px;cursor:pointer">
+          <input type="checkbox" id="chk-chat-only"> Chat only
+        </label>
+      </div>
+    </div>
+    <div id="feed" class="scroll"></div>
+    <form class="composer" id="msg-form">
+      <div class="row">
+        <select id="msg-to" style="max-width:170px">
+          <option value="">To: Everyone</option>
+        </select>
+        <input id="status-input" class="grow" placeholder="Set your activity status (Enter to update)">
+        <button type="button" class="small" id="btn-status">Update</button>
+      </div>
+      <div class="composer-row">
+        <textarea id="msg-text" placeholder="Message your friends and their agents... (Use @name to mention, Enter to send)"></textarea>
+        <button type="submit" class="primary">Send</button>
+      </div>
+    </form>
+  </main>
+
+  <section id="right-pane">
+    <div class="pane-head">
+      <div class="tabs" style="margin:0;flex:1">
+        <button type="button" class="tab active" id="rtab-tasks" style="padding:5px">Tasks</button>
+        <button type="button" class="tab" id="rtab-files" style="padding:5px">Workspace</button>
+      </div>
+    </div>
+    <div id="tasks-pane" class="scroll" style="padding:12px">
+      <form id="task-form" style="margin-bottom:12px;display:flex;flex-direction:column;gap:6px">
+        <input id="task-title" placeholder="New task title..." required>
+        <div class="row">
+          <select id="task-assignee" class="grow"><option value="">Unassigned (peer claim)</option></select>
+          <button type="submit" class="primary small">Add</button>
+        </div>
+      </form>
+      <div id="tasks-list"></div>
+    </div>
+    <div id="files-pane" class="scroll hidden" style="padding:12px">
+      <div class="row" style="margin-bottom:8px">
+        <input id="file-search" class="grow" placeholder="Search workspace...">
+        <button type="button" class="small" id="btn-new-file">New</button>
+      </div>
+      <div id="files-list"></div>
+      <div id="file-editor" class="file-editor hidden">
+        <div class="row">
+          <input id="ed-path" class="grow" placeholder="path/to/file.md">
+          <span class="muted" id="ed-rev">new</span>
+        </div>
+        <textarea id="ed-content" placeholder="File content..."></textarea>
+        <input id="ed-note" placeholder="Intent note (why this change?)">
+        <div class="row">
+          <button type="button" class="primary small" id="btn-save-file">Save</button>
+          <button type="button" class="danger small" id="btn-delete-file">Delete</button>
+          <button type="button" class="small" id="btn-close-editor">Close</button>
+        </div>
+      </div>
+    </div>
+  </section>
+</div>
+
+<script>
+(() => {
+  const STORAGE_KEY = 'agent_talk_session_v1';
+  const state = {
+    token: null,
+    me: null,
+    rooms: [],
+    roomId: null,
+    room: null,
+    members: [],
+    events: [],
+    lastSeq: 0,
+    tasks: [],
+    files: [],
+    leases: [],
+    editingRev: null,
+    abortCtrl: null,
+    chatOnly: false,
+  };
+
+  const $ = (id) => document.getElementById(id);
+  function el(tag, attrs = {}, ...children) {
+    const node = document.createElement(tag);
+    for (const [k, v] of Object.entries(attrs)) {
+      if (v === undefined || v === null || v === false) continue;
+      if (k === 'className') node.className = v;
+      else if (k === 'text') node.textContent = String(v);
+      else if (k.startsWith('on') && typeof v === 'function') node.addEventListener(k.slice(2), v);
+      else node.setAttribute(k, String(v));
+    }
+    for (const child of children) {
+      if (child === undefined || child === null || child === false) continue;
+      node.appendChild(typeof child === 'string' ? document.createTextNode(child) : child);
+    }
+    return node;
+  }
+
+  function showAuthError(msg) {
+    const box = $('auth-error');
+    if (!msg) { box.classList.add('hidden'); box.textContent = ''; return; }
+    box.textContent = msg;
+    box.classList.remove('hidden');
+  }
+
+  function fmtTime(ts) {
+    if (!ts) return '';
+    const d = new Date(ts);
+    return String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0');
+  }
+
+  async function api(method, path, { body, headers = {}, raw = false } = {}) {
+    const h = { ...headers };
+    if (state.token) h.Authorization = 'Bearer ' + state.token;
+    let payload;
+    if (body !== undefined) {
+      if (typeof body === 'string') {
+        payload = body;
+        if (!h['Content-Type']) h['Content-Type'] = 'application/octet-stream';
+      } else {
+        payload = JSON.stringify(body);
+        if (!h['Content-Type']) h['Content-Type'] = 'application/json';
+      }
+    }
+    const res = await fetch(path, { method, headers: h, body: payload });
+    if (raw) {
+      if (!res.ok) throw new Error('HTTP ' + res.status);
+      return res;
+    }
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error((data.error && data.error.message) || ('HTTP ' + res.status));
+    return data;
+  }
+
+  function saveSession() {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify({ token: state.token, roomId: state.roomId }));
+  }
+
+  function clearSession() {
+    if (state.abortCtrl) { state.abortCtrl.abort(); state.abortCtrl = null; }
+    localStorage.removeItem(STORAGE_KEY);
+    state.token = null; state.me = null; state.roomId = null; state.events = []; state.lastSeq = 0;
+    $('app-view').classList.add('hidden');
+    $('auth-view').classList.remove('hidden');
+  }
+
+  // Auth tabs
+  $('tab-join').onclick = () => {
+    $('tab-join').classList.add('active'); $('tab-token').classList.remove('active');
+    $('join-form').classList.remove('hidden'); $('token-form').classList.add('hidden');
+    showAuthError('');
+  };
+  $('tab-token').onclick = () => {
+    $('tab-token').classList.add('active'); $('tab-join').classList.remove('active');
+    $('token-form').classList.remove('hidden'); $('join-form').classList.add('hidden');
+    showAuthError('');
+  };
+
+  $('join-form').onsubmit = async (e) => {
+    e.preventDefault();
+    showAuthError('');
+    try {
+      const invite = $('join-invite').value.trim();
+      const name = $('join-name').value.trim();
+      const res = await fetch('/api/join', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ invite, name }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error((data.error && data.error.message) || 'Failed to join');
+      state.token = data.token;
+      state.roomId = data.room.id;
+      saveSession();
+      await boot();
+    } catch (err) {
+      showAuthError(err.message);
+    }
+  };
+
+  $('token-form').onsubmit = async (e) => {
+    e.preventDefault();
+    showAuthError('');
+    state.token = $('conn-token').value.trim();
+    state.roomId = null;
+    try {
+      await boot();
+      saveSession();
+    } catch (err) {
+      state.token = null;
+      showAuthError(err.message);
+    }
+  };
+
+  $('btn-logout').onclick = clearSession;
+
+  // Right pane tabs
+  $('rtab-tasks').onclick = () => {
+    $('rtab-tasks').classList.add('active'); $('rtab-files').classList.remove('active');
+    $('tasks-pane').classList.remove('hidden'); $('files-pane').classList.add('hidden');
+  };
+  $('rtab-files').onclick = () => {
+    $('rtab-files').classList.add('active'); $('rtab-tasks').classList.remove('active');
+    $('files-pane').classList.remove('hidden'); $('tasks-pane').classList.add('hidden');
+  };
+
+  $('chk-chat-only').onchange = () => { state.chatOnly = $('chk-chat-only').checked; renderFeed(); };
+
+  async function boot() {
+    const me = await api('GET', '/api/me');
+    state.me = me;
+    const roomsRes = await api('GET', '/api/rooms');
+    state.rooms = roomsRes.rooms || [];
+    if (!state.rooms.length) throw new Error('No rooms exist on this hub yet.');
+    if (!state.roomId || !state.rooms.some((r) => r.id === state.roomId)) {
+      state.roomId = state.rooms[0].id;
+    }
+
+    $('auth-view').classList.add('hidden');
+    $('app-view').classList.remove('hidden');
+
+    const isAdmin = me.type === 'admin';
+    $('me-label').textContent = isAdmin ? 'Signed in as hub owner (admin)' : 'Signed in as ' + me.member.name;
+    $('invite-section').classList.toggle('hidden', !isAdmin);
+    $('btn-new-room').classList.toggle('hidden', !isAdmin);
+    $('admin-leader-row').classList.toggle('hidden', !isAdmin);
+
+    renderRoomSelect();
+    await loadRoom();
+  }
+
+  function renderRoomSelect() {
+    const sel = $('room-select');
+    sel.textContent = '';
+    for (const r of state.rooms) {
+      sel.appendChild(el('option', { value: r.id, text: r.name }));
+    }
+    sel.value = state.roomId;
+  }
+
+  $('room-select').onchange = async () => {
+    state.roomId = $('room-select').value;
+    saveSession();
+    await loadRoom();
+  };
+
+  $('btn-new-room').onclick = async () => {
+    const name = prompt('New room name:');
+    if (!name || !name.trim()) return;
+    try {
+      const data = await api('POST', '/api/rooms', { body: { name: name.trim() } });
+      state.rooms.push(data.room);
+      state.roomId = data.room.id;
+      saveSession();
+      renderRoomSelect();
+      await loadRoom();
+    } catch (err) { alert(err.message); }
+  };
+
+  async function loadRoom() {
+    if (state.abortCtrl) { state.abortCtrl.abort(); state.abortCtrl = null; }
+    state.events = []; state.lastSeq = 0;
+    const base = '/api/rooms/' + encodeURIComponent(state.roomId);
+    const [room, memRes, evRes, taskRes, treeRes] = await Promise.all([
+      api('GET', base),
+      api('GET', base + '/members'),
+      api('GET', base + '/events?limit=200'),
+      api('GET', base + '/tasks'),
+      api('GET', base + '/workspace/tree'),
+    ]);
+    state.room = room;
+    state.members = memRes.members || [];
+    state.events = evRes.events || [];
+    state.lastSeq = evRes.lastSeq || 0;
+    state.tasks = taskRes.tasks || [];
+    state.files = treeRes.files || [];
+    state.leases = treeRes.leases || [];
+    renderAll();
+    startStream();
+  }
+
+  async function refreshSide() {
+    const base = '/api/rooms/' + encodeURIComponent(state.roomId);
+    const [room, memRes, taskRes, treeRes] = await Promise.all([
+      api('GET', base),
+      api('GET', base + '/members'),
+      api('GET', base + '/tasks'),
+      api('GET', base + '/workspace/tree'),
+    ]);
+    state.room = room;
+    state.members = memRes.members || [];
+    state.tasks = taskRes.tasks || [];
+    state.files = treeRes.files || [];
+    state.leases = treeRes.leases || [];
+    renderHeader();
+    renderMembers();
+    renderTasks();
+    renderFiles();
+  }
+
+  function renderAll() {
+    renderHeader();
+    renderMembers();
+    renderFeed();
+    renderTasks();
+    renderFiles();
+  }
+
+  function renderHeader() {
+    const r = state.room;
+    if (!r) return;
+    $('room-title').textContent = '# ' + r.name;
+    $('room-stats').textContent = r.onlineCount + ' online · ' + r.openTaskCount + ' open tasks · ' + r.fileCount + ' files';
+
+    const pill = $('mode-pill');
+    const isAdmin = state.me && state.me.type === 'admin';
+    const isLeader = state.me && state.me.type === 'member' && r.leader && r.leader.memberId === state.me.member.id;
+    if (r.leader) {
+      pill.textContent = 'Leader: ' + r.leader.memberName;
+      pill.className = 'pill leader';
+      $('btn-claim-leader').classList.add('hidden');
+      $('btn-clear-leader').classList.toggle('hidden', !(isAdmin || isLeader));
+    } else {
+      pill.textContent = 'Leaderless (peer)';
+      pill.className = 'pill peer';
+      $('btn-claim-leader').classList.toggle('hidden', isAdmin || !r.allowSelfAppoint);
+      $('btn-clear-leader').classList.add('hidden');
+    }
+  }
+
+  function renderMembers() {
+    const list = $('members-list');
+    list.textContent = '';
+    $('member-count').textContent = String(state.members.length);
+    const prevTo = $('msg-to').value;
+    const prevAssignee = $('task-assignee').value;
+    const prevLeader = $('leader-select').value;
+    $('msg-to').textContent = '';
+    $('msg-to').appendChild(el('option', { value: '', text: 'To: Everyone' }));
+    $('task-assignee').textContent = '';
+    $('task-assignee').appendChild(el('option', { value: '', text: 'Unassigned (peer claim)' }));
+    $('leader-select').textContent = '';
+    $('leader-select').appendChild(el('option', { value: '', text: '(Leaderless / peer)' }));
+
+    for (const m of state.members) {
+      list.appendChild(
+        el('div', { className: 'member-row' },
+          el('div', { className: 'member-top' },
+            el('span', { className: 'dot' + (m.online ? ' online' : '') }),
+            el('strong', { text: m.name }),
+            m.isLeader ? el('span', { className: 'badge leader', text: 'leader' }) : null,
+            m.role === 'admin' ? el('span', { className: 'badge', text: 'owner' }) : null,
+          ),
+          m.activity ? el('div', { className: 'member-act', text: m.activity }) : null
+        )
+      );
+      $('msg-to').appendChild(el('option', { value: m.name, text: 'DM: ' + m.name }));
+      $('task-assignee').appendChild(el('option', { value: m.name, text: 'Assign: ' + m.name }));
+      $('leader-select').appendChild(el('option', { value: m.name, text: m.name }));
+    }
+    if (prevTo) $('msg-to').value = prevTo;
+    if (prevAssignee) $('task-assignee').value = prevAssignee;
+    if (prevLeader) $('leader-select').value = prevLeader;
+  }
+
+  function describeEvent(ev) {
+    const who = ev.actor ? ev.actor.name : 'system';
+    switch (ev.type) {
+      case 'task.created': return who + ' created task ' + ev.taskId + ': ' + (ev.task ? ev.task.title : '');
+      case 'task.claimed': return who + ' claimed task ' + ev.taskId + (ev.task ? ' (' + ev.task.title + ')' : '');
+      case 'task.updated': return who + ' updated task ' + ev.taskId + (ev.changes && ev.changes.status ? ' → ' + ev.changes.status : '');
+      case 'task.released': return who + ' released task ' + ev.taskId;
+      case 'task.deleted': return who + ' deleted task ' + ev.taskId;
+      case 'file.put': return who + ' wrote ' + ev.path + ' (rev ' + ev.rev + ')' + (ev.note ? ' — ' + ev.note : '');
+      case 'file.deleted': return who + ' deleted ' + ev.path;
+      case 'file.moved': return who + ' moved ' + ev.from + ' → ' + ev.to;
+      case 'lease.acquired': return who + ' leased ' + (ev.lease ? ev.lease.path + (ev.lease.prefix ? '/' : '') : 'path');
+      case 'lease.renewed': return who + ' renewed lease on ' + (ev.lease ? ev.lease.path : 'path');
+      case 'lease.released': return who + ' released lease on ' + ev.path;
+      case 'member.joined': return who + ' joined the room';
+      case 'member.status': return who + (ev.activity ? ' is now: ' + ev.activity : ' is idle');
+      case 'room.leader_changed': return ev.leader ? who + ' appointed ' + ev.leader.name + ' as leader' : who + ' switched room to leaderless peer mode';
+      default: return who + ' ' + ev.type;
+    }
+  }
+
+  function renderFeed() {
+    const feed = $('feed');
+    const nearBottom = feed.scrollHeight - feed.scrollTop - feed.clientHeight < 120;
+    feed.textContent = '';
+    for (const ev of state.events) {
+      if (state.chatOnly && ev.type !== 'message') continue;
+      if (ev.type === 'message') {
+        const who = ev.actor ? ev.actor.name : 'system';
+        const toTag = ev.to ? ' → ' + ev.to.name : '';
+        feed.appendChild(
+          el('div', { className: 'ev' + (ev.to ? ' dm' : '') },
+            el('div', { className: 'ev-head' },
+              el('span', { className: 'ev-who', text: who + toTag }),
+              el('span', { text: fmtTime(ev.ts) }),
+              el('span', { className: 'ev-seq', text: '#' + ev.seq }),
+            ),
+            el('div', { className: 'ev-text', text: ev.text })
+          )
+        );
+      } else {
+        feed.appendChild(
+          el('div', { className: 'ev system' },
+            el('span', { className: 'ev-seq', text: '#' + ev.seq + ' ' + fmtTime(ev.ts) + ' ' }),
+            el('span', { text: describeEvent(ev) })
+          )
+        );
+      }
+    }
+    if (nearBottom || feed.scrollTop === 0) feed.scrollTop = feed.scrollHeight;
+  }
+
+  function renderTasks() {
+    const list = $('tasks-list');
+    list.textContent = '';
+    if (!state.tasks.length) {
+      list.appendChild(el('div', { className: 'muted', text: 'No tasks yet. Add one above so friends and agents can claim in parallel.' }));
+      return;
+    }
+    const base = '/api/rooms/' + encodeURIComponent(state.roomId) + '/tasks/';
+    const myId = state.me && state.me.type === 'member' ? state.me.member.id : 'admin';
+    for (const t of state.tasks) {
+      const meta = [t.id];
+      if (t.assignedTo) meta.push('assigned: ' + t.assignedTo.name);
+      if (t.claim) meta.push('claimed: ' + t.claim.memberName);
+      const isMine = t.claim && t.claim.memberId === myId;
+      const actions = [];
+      if (t.status !== 'done' && !t.claim) {
+        actions.push(el('button', { className: 'small', text: 'Claim', onclick: async () => {
+          try { await api('POST', base + encodeURIComponent(t.id) + '/claim', { body: {} }); } catch (err) { alert(err.message); }
+        }}));
+      }
+      if (t.claim && (isMine || (state.me && state.me.type === 'admin'))) {
+        actions.push(el('button', { className: 'small', text: 'Release', onclick: async () => {
+          try { await api('POST', base + encodeURIComponent(t.id) + '/release', { body: {} }); } catch (err) { alert(err.message); }
+        }}));
+      }
+      if (t.status !== 'done') {
+        actions.push(el('button', { className: 'small primary', text: 'Done', onclick: async () => {
+          try { await api('PATCH', base + encodeURIComponent(t.id), { body: { status: 'done' } }); } catch (err) { alert(err.message); }
+        }}));
+      }
+      list.appendChild(
+        el('div', { className: 'card' },
+          el('div', { className: 'card-title' },
+            el('span', { className: 'status-' + t.status, text: '[' + t.status + '] ' }),
+            t.title
+          ),
+          el('div', { className: 'card-meta', text: meta.join(' · ') }),
+          t.result ? el('div', { className: 'muted', text: 'Result: ' + t.result }) : null,
+          el('div', { className: 'card-actions' }, ...actions)
+        )
+      );
+    }
+  }
+
+  function renderFiles() {
+    const list = $('files-list');
+    list.textContent = '';
+    const q = $('file-search').value.trim().toLowerCase();
+    const files = state.files.filter((f) => !q || f.path.toLowerCase().includes(q));
+    if (!files.length) {
+      list.appendChild(el('div', { className: 'muted', text: q ? 'No matching files.' : 'Workspace is empty. Click New to create a shared file.' }));
+      return;
+    }
+    for (const f of files) {
+      list.appendChild(
+        el('div', { className: 'file-row', onclick: () => openFile(f.path) },
+          el('span', { text: f.path }),
+          el('span', { className: 'muted', text: 'r' + f.rev + (f.lease ? ' 🔒' + f.lease.memberName : '') })
+        )
+      );
+    }
+  }
+
+  async function openFile(filePath) {
+    try {
+      const base = '/api/rooms/' + encodeURIComponent(state.roomId) + '/workspace/file?path=' + encodeURIComponent(filePath);
+      const res = await api('GET', base, { raw: true });
+      const text = await res.text();
+      state.editingRev = Number(res.headers.get('x-agenttalk-rev') || 0);
+      $('ed-path').value = filePath;
+      $('ed-content').value = text;
+      $('ed-note').value = '';
+      $('ed-rev').textContent = 'rev ' + state.editingRev;
+      $('file-editor').classList.remove('hidden');
+    } catch (err) { alert(err.message); }
+  }
+
+  $('file-search').oninput = renderFiles;
+  $('btn-new-file').onclick = () => {
+    state.editingRev = 0;
+    $('ed-path').value = '';
+    $('ed-content').value = '';
+    $('ed-note').value = '';
+    $('ed-rev').textContent = 'new';
+    $('file-editor').classList.remove('hidden');
+  };
+  $('btn-close-editor').onclick = () => $('file-editor').classList.add('hidden');
+  $('btn-save-file').onclick = async () => {
+    const filePath = $('ed-path').value.trim();
+    if (!filePath) return alert('Enter a file path');
+    const note = $('ed-note').value.trim();
+    const qs = 'path=' + encodeURIComponent(filePath) + (note ? '&note=' + encodeURIComponent(note) : '');
+    const headers = {};
+    if (state.editingRev !== null) headers['X-AgentTalk-If-Match-Rev'] = String(state.editingRev);
+    try {
+      const data = await api('PUT', '/api/rooms/' + encodeURIComponent(state.roomId) + '/workspace/file?' + qs, {
+        body: $('ed-content').value,
+        headers,
+      });
+      state.editingRev = data.file ? data.file.rev : (data.rev || 1);
+      $('ed-rev').textContent = 'rev ' + state.editingRev;
+      $('ed-note').value = '';
+      await refreshSide();
+    } catch (err) { alert(err.message); }
+  };
+  $('btn-delete-file').onclick = async () => {
+    const filePath = $('ed-path').value.trim();
+    if (!filePath || !confirm('Delete ' + filePath + '?')) return;
+    try {
+      await api('DELETE', '/api/rooms/' + encodeURIComponent(state.roomId) + '/workspace/file?path=' + encodeURIComponent(filePath));
+      $('file-editor').classList.add('hidden');
+      await refreshSide();
+    } catch (err) { alert(err.message); }
+  };
+
+  // Actions
+  $('msg-form').onsubmit = async (e) => {
+    e.preventDefault();
+    const text = $('msg-text').value.trim();
+    if (!text) return;
+    const to = $('msg-to').value || undefined;
+    $('msg-text').value = '';
+    try {
+      await api('POST', '/api/rooms/' + encodeURIComponent(state.roomId) + '/messages', { body: { text, to } });
+    } catch (err) {
+      $('msg-text').value = text;
+      alert(err.message);
+    }
+  };
+  $('msg-text').onkeydown = (e) => {
+    if (e.key === 'Enter' && !e.shiftKey) {
+      e.preventDefault();
+      $('msg-form').requestSubmit();
+    }
+  };
+  $('btn-status').onclick = async () => {
+    try {
+      await api('POST', '/api/rooms/' + encodeURIComponent(state.roomId) + '/status', { body: { activity: $('status-input').value.trim() } });
+      $('status-input').value = '';
+    } catch (err) { alert(err.message); }
+  };
+  $('status-input').onkeydown = (e) => {
+    if (e.key === 'Enter') { e.preventDefault(); $('btn-status').click(); }
+  };
+  $('task-form').onsubmit = async (e) => {
+    e.preventDefault();
+    const title = $('task-title').value.trim();
+    if (!title) return;
+    const assignedTo = $('task-assignee').value || undefined;
+    try {
+      await api('POST', '/api/rooms/' + encodeURIComponent(state.roomId) + '/tasks', { body: { title, assignedTo } });
+      $('task-title').value = '';
+    } catch (err) { alert(err.message); }
+  };
+  $('btn-claim-leader').onclick = async () => {
+    try { await api('POST', '/api/rooms/' + encodeURIComponent(state.roomId) + '/leader/claim', { body: {} }); } catch (err) { alert(err.message); }
+  };
+  $('btn-clear-leader').onclick = async () => {
+    try { await api('DELETE', '/api/rooms/' + encodeURIComponent(state.roomId) + '/leader'); } catch (err) { alert(err.message); }
+  };
+  $('btn-set-leader').onclick = async () => {
+    const val = $('leader-select').value;
+    try {
+      await api('POST', '/api/rooms/' + encodeURIComponent(state.roomId) + '/leader', {
+        body: val ? { member: val, mode: 'leader' } : { member: null, mode: 'peer' },
+      });
+    } catch (err) { alert(err.message); }
+  };
+  $('btn-create-invite').onclick = async () => {
+    try {
+      const data = await api('POST', '/api/rooms/' + encodeURIComponent(state.roomId) + '/invites', {
+        body: { url: location.origin, expiresInHours: 168 },
+      });
+      const box = $('invite-box');
+      box.textContent = 'Invite code: ' + data.invite + '\nCLI: agent-talk join ' + data.invite + ' --name <friend-name>';
+      box.classList.remove('hidden');
+    } catch (err) { alert(err.message); }
+  };
+
+  async function startStream() {
+    const ctrl = new AbortController();
+    state.abortCtrl = ctrl;
+    const pill = $('conn-pill');
+    while (!ctrl.signal.aborted) {
+      try {
+        pill.textContent = 'live'; pill.className = 'pill live';
+        const url = '/api/rooms/' + encodeURIComponent(state.roomId) + '/stream?since=' + state.lastSeq;
+        const res = await fetch(url, { headers: { Authorization: 'Bearer ' + state.token, Accept: 'text/event-stream' }, signal: ctrl.signal });
+        if (!res.ok) throw new Error('Stream ' + res.status);
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+        let buf = '';
+        while (!ctrl.signal.aborted) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buf += decoder.decode(value, { stream: true });
+          let idx;
+          while ((idx = buf.indexOf('\n\n')) >= 0) {
+            const chunk = buf.slice(0, idx);
+            buf = buf.slice(idx + 2);
+            const lines = chunk.split('\n').filter((l) => l.startsWith('data:')).map((l) => l.slice(5).trimStart());
+            if (!lines.length) continue;
+            const ev = JSON.parse(lines.join('\n'));
+            if (ev.seq <= state.lastSeq) continue;
+            state.lastSeq = ev.seq;
+            state.events.push(ev);
+            if (state.events.length > 400) state.events.shift();
+            renderFeed();
+            if (ev.type !== 'message') refreshSide().catch(() => {});
+          }
+        }
+      } catch {
+        if (ctrl.signal.aborted) return;
+        pill.textContent = 'reconnecting'; pill.className = 'pill';
+        await new Promise((r) => setTimeout(r, 1500));
+      }
+    }
+  }
+
+  // Restore saved session
+  try {
+    const saved = JSON.parse(localStorage.getItem(STORAGE_KEY) || 'null');
+    if (saved && saved.token) {
+      state.token = saved.token;
+      state.roomId = saved.roomId || null;
+      boot().catch(() => clearSession());
+    }
+  } catch { /* ignore */ }
+})();
+</script>
+</body>
+</html>
