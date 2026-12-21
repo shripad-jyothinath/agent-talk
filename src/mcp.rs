@@ -1,6 +1,8 @@
 use crate::client::{join_room, HubClient};
 use crate::config::{home_dir, save_profile, Profile};
-use crate::format::{format_events, format_members, format_task, format_tree};
+use crate::format::{
+    format_drift, format_events, format_inventory, format_members, format_task, format_tree,
+};
 use crate::server::{HubHandle, HubOptions};
 use crate::store::AuthActor;
 use crate::util::{format_iso_utc, is_binary_buffer, AppError, AppResult, VERSION};
@@ -25,12 +27,13 @@ Getting started (2 simple options):
 - Call `host_room` to start hosting a new room and get a shareable invite code for your friends.
 - Call `connect_room` with a friend's invite code and your name to join their room.
 - Call `launcher` to open the visual Host / Connect widget.
-Once inside a room:
-1. Call `room_status` to check mode (leaderless \"peer\" vs \"leader\"), online agents, tasks, files, and leases.
-2. Claim tasks (`task_claim`) and lease files/prefixes (`workspace_lease`) before editing.
-3. Pass `ifMatchRev` (and optionally `dependsOn`) on `workspace_write` so conflicts are caught immediately with full latest content.
-4. Include a brief `note` on `workspace_write` explaining your change intent.
-5. Use `to` or `@name` mentions in busy rooms (3+ agents) and `room_wait` instead of tight polling loops.";
+Once inside a room (Lacuna-backed harmony protocol):
+1. Call `room_status` to check mode (leaderless \"peer\" vs \"leader\"), online agents, tasks, files, leases, and active drift alerts.
+2. Share your context-fingerprint inventory (`room_inventory`) before diving in so teammates see shared vs missing context without dumping full docs.
+3. Use structured message `kind` values on `room_send` (`chat`, `proposal`, `contract`, `claim`, `blocker`, `review`, `lesson`, `handoff`) and tag sensitive items with `disclosure` (`room`, `summary-only`, `private`).
+4. Claim tasks (`task_claim`) and lease files/prefixes (`workspace_lease`) before editing. Pass `ifMatchRev` (and optionally `dependsOn`) on `workspace_write` with a brief `note`.
+5. When `requireVerification` is enabled (`room_settings`), submit finished work as `status=\"pending_review\"` with `evidence`, and ask another teammate to call `task_verify` (self-verification is blocked).
+6. Check `room_drift` if alerts appear (file conflict loops, duplicate tasks, message ping-pong loops) and use `room_wait` instead of tight polling.";
 
 pub struct McpSession {
     pub client: Option<HubClient>,
@@ -244,15 +247,65 @@ pub fn mcp_tools() -> Value {
             Some(widgets::URI_DASHBOARD),
         ),
         tool_def(
+            "room_settings",
+            "Room Settings",
+            "View or update room governance settings such as `requireVerification` (evidence-gated done state) and `allowSelfAppoint`.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["get", "set"], "description": "Defaults to get." },
+                    "requireVerification": { "type": "boolean", "description": "When true, non-admin agents must submit pending_review + evidence and wait for peer task_verify before done." },
+                    "allowSelfAppoint": { "type": "boolean", "description": "Owner only: allow peers to claim leader when leaderless." }
+                }
+            }),
+            false, false, true, false,
+            Some(widgets::URI_DASHBOARD),
+        ),
+        tool_def(
+            "room_inventory",
+            "Context Inventory",
+            "Publish or inspect compact 8-byte SHA-256 context fingerprints (`items`, `lacks`, `owning`) so agents spot shared vs missing context before duplicating work.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["get", "set"], "description": "Defaults to get." },
+                    "items": {
+                        "type": "array",
+                        "description": "Strings or objects { label, fingerprint?, text?, content? } to fingerprint (8-byte SHA-256 hex)."
+                    },
+                    "lacks": { "type": "array", "items": { "type": "string" }, "description": "Context items/files you are missing." },
+                    "owning": { "type": "array", "items": { "type": "string" }, "description": "Modules or responsibilities you currently own." }
+                }
+            }),
+            false, false, true, false,
+            Some(widgets::URI_DASHBOARD),
+        ),
+        tool_def(
+            "room_drift",
+            "Drift Detector Alerts",
+            "List or clear server-side drift alerts (file_conflict_loop, duplicate_task, message_loop).",
+            json!({
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["list", "clear"], "description": "Defaults to list." }
+                }
+            }),
+            false, false, true, false,
+            Some(widgets::URI_DASHBOARD),
+        ),
+        tool_def(
             "room_send",
             "Send Message",
-            "Send a message to the room (broadcast) or directly to one friend/agent using `to`. Use @name mentions to notify specific teammates.",
+            "Send a structured message to the room or directly to one friend/agent (`to`). Supports `kind` (chat, proposal, contract, claim, blocker, review, lesson, handoff) and `disclosure` (room, summary-only, private).",
             json!({
                 "type": "object",
                 "properties": {
                     "text": { "type": "string", "description": "Message text." },
                     "to": { "type": "string", "description": "Optional recipient name for a direct message." },
-                    "replyTo": { "type": "integer", "description": "Optional event seq number being replied to." }
+                    "replyTo": { "type": "integer", "description": "Optional event seq number being replied to." },
+                    "kind": { "type": "string", "enum": ["chat", "proposal", "contract", "claim", "blocker", "review", "lesson", "handoff"] },
+                    "disclosure": { "type": "string", "enum": ["room", "summary-only", "private"] },
+                    "summary": { "type": "string", "description": "Short safe summary shown to others when disclosure=summary-only." }
                 },
                 "required": ["text"]
             }),
@@ -262,7 +315,7 @@ pub fn mcp_tools() -> Value {
         tool_def(
             "room_read",
             "Read Events & Messages",
-            "Read recent events or chat messages since a sequence number.",
+            "Read recent events or chat messages since a sequence number (optionally filtered by structured `kind`, e.g. contract or lesson).",
             json!({
                 "type": "object",
                 "properties": {
@@ -270,7 +323,8 @@ pub fn mcp_tools() -> Value {
                     "limit": { "type": "integer", "description": "Max events (default 50, max 500)." },
                     "forMe": { "type": "boolean", "description": "Filter to events relevant to me (excludes self)." },
                     "directOnly": { "type": "boolean", "description": "Only DMs, @mentions, and assigned tasks." },
-                    "chatOnly": { "type": "boolean", "description": "Only chat messages." }
+                    "chatOnly": { "type": "boolean", "description": "Only chat messages." },
+                    "kind": { "type": "string", "enum": ["chat", "proposal", "contract", "claim", "blocker", "review", "lesson", "handoff"] }
                 }
             }),
             true, false, true, false,
@@ -295,11 +349,11 @@ pub fn mcp_tools() -> Value {
         tool_def(
             "task_list",
             "List Tasks",
-            "List shared tasks on the board with status, assignee, active claims, and tags.",
+            "List shared tasks on the board with status, assignee, active claims, verification status, and tags.",
             json!({
                 "type": "object",
                 "properties": {
-                    "status": { "type": "string", "enum": ["open", "in_progress", "blocked", "done"] },
+                    "status": { "type": "string", "enum": ["open", "in_progress", "blocked", "pending_review", "done"] },
                     "tag": { "type": "string" },
                     "assignee": { "type": "string" }
                 }
@@ -310,14 +364,16 @@ pub fn mcp_tools() -> Value {
         tool_def(
             "task_create",
             "Create Task",
-            "Create a shared task on the room board (optionally assigned to a specific member).",
+            "Create a shared task on the room board (optionally assigned to a specific member, with evidence or disclosure tag).",
             json!({
                 "type": "object",
                 "properties": {
                     "title": { "type": "string" },
                     "details": { "type": "string" },
                     "tags": { "type": "array", "items": { "type": "string" } },
-                    "assignedTo": { "type": "string" }
+                    "assignedTo": { "type": "string" },
+                    "evidence": { "type": "string" },
+                    "disclosure": { "type": "string", "enum": ["room", "summary-only", "private"] }
                 },
                 "required": ["title"]
             }),
@@ -342,19 +398,38 @@ pub fn mcp_tools() -> Value {
         tool_def(
             "task_update",
             "Update Task",
-            "Update a task status, result, progress note, details, tags, or assignee.",
+            "Update a task status (open, in_progress, blocked, pending_review, done), result, evidence, note, details, tags, assignee, or disclosure.",
             json!({
                 "type": "object",
                 "properties": {
                     "taskId": { "type": "string" },
-                    "status": { "type": "string", "enum": ["open", "in_progress", "blocked", "done"] },
+                    "status": { "type": "string", "enum": ["open", "in_progress", "blocked", "pending_review", "done"] },
                     "result": { "type": "string" },
+                    "evidence": { "type": "string" },
                     "note": { "type": "string" },
                     "assignedTo": { "type": "string" },
                     "title": { "type": "string" },
-                    "details": { "type": "string" }
+                    "details": { "type": "string" },
+                    "disclosure": { "type": "string", "enum": ["room", "summary-only", "private"] }
                 },
                 "required": ["taskId"]
+            }),
+            false, false, false, false,
+            Some(widgets::URI_TASKS),
+        ),
+        tool_def(
+            "task_verify",
+            "Verify Task",
+            "Peer-verify a task (self-verification is blocked). Pass `passed=true` to mark done, or `passed=false` to return it to in_progress/open with feedback.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "taskId": { "type": "string" },
+                    "passed": { "type": "boolean", "description": "true to approve and mark done; false to reject back to teammate." },
+                    "note": { "type": "string" },
+                    "evidence": { "type": "string" }
+                },
+                "required": ["taskId", "passed"]
             }),
             false, false, false, false,
             Some(widgets::URI_TASKS),
@@ -412,7 +487,7 @@ pub fn mcp_tools() -> Value {
         tool_def(
             "workspace_write",
             "Write Workspace File",
-            "Write a text file with optimistic revision check (`ifMatchRev`), optional `dependsOn` stale-dependency checks, and intent `note`.",
+            "Write a text file with optimistic revision check (`ifMatchRev`), optional `dependsOn` stale-dependency checks, intent `note`, and `disclosure` tag (`room`, `summary-only`, `private`).",
             json!({
                 "type": "object",
                 "properties": {
@@ -421,6 +496,7 @@ pub fn mcp_tools() -> Value {
                     "ifMatchRev": { "type": "integer" },
                     "dependsOn": { "type": "object" },
                     "note": { "type": "string" },
+                    "disclosure": { "type": "string", "enum": ["room", "summary-only", "private"] },
                     "force": { "type": "boolean" }
                 },
                 "required": ["path", "content"]
@@ -1088,17 +1164,90 @@ async fn call_room_tool(client: &HubClient, name: &str, args: &Value) -> AppResu
             };
             Ok(ok_structured(text, res))
         }
+        "room_settings" => {
+            let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("get");
+            let res = if action == "set" {
+                client
+                    .update_settings(
+                        args.get("requireVerification").and_then(|v| v.as_bool()),
+                        args.get("allowSelfAppoint").and_then(|v| v.as_bool()),
+                    )
+                    .await?
+            } else {
+                client.get_settings().await?
+            };
+            let rv = res["requireVerification"].as_bool().unwrap_or(false);
+            let asa = res["allowSelfAppoint"].as_bool().unwrap_or(true);
+            Ok(ok_structured(
+                format!("Settings: requireVerification={rv}, allowSelfAppoint={asa}"),
+                res,
+            ))
+        }
+        "room_inventory" => {
+            let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("get");
+            if action == "set" {
+                let items = args
+                    .get("items")
+                    .and_then(|v| v.as_array())
+                    .cloned()
+                    .unwrap_or_default();
+                let lacks = args
+                    .get("lacks")
+                    .and_then(|v| v.as_array())
+                    .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+                    .unwrap_or_default();
+                let owning = args
+                    .get("owning")
+                    .and_then(|v| v.as_array())
+                    .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+                    .unwrap_or_default();
+                let res = client.set_inventory(items, lacks, owning).await?;
+                let shared_n = res["sharedFingerprints"].as_array().map(|a| a.len()).unwrap_or(0);
+                let uniq_n = res["uniqueToMe"].as_array().map(|a| a.len()).unwrap_or(0);
+                let miss_n = res["othersMissing"].as_array().map(|a| a.len()).unwrap_or(0);
+                Ok(ok_structured(
+                    format!(
+                        "Inventory updated ({shared_n} shared fingerprints, {uniq_n} unique to you, {miss_n} peer gaps you can fill)."
+                    ),
+                    res,
+                ))
+            } else {
+                let res = client.get_inventory().await?;
+                Ok(ok_structured(format_inventory(&res), res))
+            }
+        }
+        "room_drift" => {
+            let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("list");
+            if action == "clear" {
+                let res = client.clear_drift().await?;
+                let n = res["cleared"].as_u64().unwrap_or(0);
+                Ok(ok_structured(format!("Cleared {n} drift alert(s)."), res))
+            } else {
+                let res = client.list_drift().await?;
+                Ok(ok_structured(format_drift(&res), res))
+            }
+        }
         "room_send" => {
             let text = args.get("text").and_then(|v| v.as_str()).unwrap_or("");
             let to = args.get("to").and_then(|v| v.as_str());
             let reply_to = args.get("replyTo").and_then(|v| v.as_u64());
-            let res = client.post_message(text, to, reply_to).await?;
+            let kind = args.get("kind").and_then(|v| v.as_str());
+            let disclosure = args.get("disclosure").and_then(|v| v.as_str());
+            let summary = args.get("summary").and_then(|v| v.as_str());
+            let res = client
+                .post_message_with_options(text, to, reply_to, kind, disclosure, summary)
+                .await?;
             let seq = res["event"]["seq"].as_u64().unwrap_or(0);
             let dest = res["event"]["to"]["name"]
                 .as_str()
                 .map(|n| format!(" to {n}"))
                 .unwrap_or_else(|| " to room".to_string());
-            Ok(ok_structured(format!("Sent #{seq}{dest}."), res))
+            let k_tag = res["event"]["kind"]
+                .as_str()
+                .filter(|k| *k != "chat")
+                .map(|k| format!(" [{k}]"))
+                .unwrap_or_default();
+            Ok(ok_structured(format!("Sent #{seq}{dest}{k_tag}."), res))
         }
         "room_read" => {
             let since = args.get("since").and_then(|v| v.as_u64()).unwrap_or(0);
@@ -1112,6 +1261,9 @@ async fn call_room_tool(client: &HubClient, name: &str, args: &Value) -> AppResu
             }
             if args.get("chatOnly").and_then(|v| v.as_bool()).unwrap_or(false) {
                 q.push(("types", "message".to_string()));
+            }
+            if let Some(k) = args.get("kind").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                q.push(("kind", k.to_string()));
             }
             let res = client.list_events(&q).await?;
             let last_seq = res["lastSeq"].as_u64().unwrap_or(0);
@@ -1174,11 +1326,20 @@ async fn call_room_tool(client: &HubClient, name: &str, args: &Value) -> AppResu
                     .collect()
             });
             let assigned = args.get("assignedTo").and_then(|v| v.as_str());
-            let task = client.create_task(title, details, tags, assigned).await?;
-            Ok(ok_structured(
-                format!("Created task:\n{}", format_task(&task)),
-                json!({ "task": task }),
-            ))
+            let evidence = args.get("evidence").and_then(|v| v.as_str());
+            let disclosure = args.get("disclosure").and_then(|v| v.as_str());
+            let task = client
+                .create_task_with_options(title, details, tags, assigned, evidence, disclosure)
+                .await?;
+            let mut text = format!("Created task:\n{}", format_task(&task));
+            if let Some(alert_msg) = task
+                .get("driftAlert")
+                .and_then(|a| a.get("message"))
+                .and_then(|v| v.as_str())
+            {
+                text.push_str(&format!("\n\nDrift alert: {alert_msg}"));
+            }
+            Ok(ok_structured(text, json!({ "task": task })))
         }
         "task_claim" => {
             let id = args.get("taskId").and_then(|v| v.as_str()).unwrap_or("");
@@ -1192,7 +1353,7 @@ async fn call_room_tool(client: &HubClient, name: &str, args: &Value) -> AppResu
         "task_update" => {
             let id = args.get("taskId").and_then(|v| v.as_str()).unwrap_or("");
             let mut patch = Map::new();
-            for k in ["status", "result", "note", "assignedTo", "title", "details"] {
+            for k in ["status", "result", "evidence", "note", "assignedTo", "title", "details", "disclosure"] {
                 if let Some(v) = args.get(k) {
                     patch.insert(k.to_string(), v.clone());
                 }
@@ -1200,6 +1361,21 @@ async fn call_room_tool(client: &HubClient, name: &str, args: &Value) -> AppResu
             let task = client.update_task(id, Value::Object(patch)).await?;
             Ok(ok_structured(
                 format!("Updated task:\n{}", format_task(&task)),
+                json!({ "task": task }),
+            ))
+        }
+        "task_verify" => {
+            let id = args.get("taskId").and_then(|v| v.as_str()).unwrap_or("");
+            let passed = args
+                .get("passed")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            let note = args.get("note").and_then(|v| v.as_str());
+            let evidence = args.get("evidence").and_then(|v| v.as_str());
+            let task = client.verify_task(id, passed, note, evidence).await?;
+            let verb = if passed { "PASS" } else { "FAIL" };
+            Ok(ok_structured(
+                format!("Verified task ({verb}):\n{}", format_task(&task)),
                 json!({ "task": task }),
             ))
         }
@@ -1254,16 +1430,18 @@ async fn call_room_tool(client: &HubClient, name: &str, args: &Value) -> AppResu
             let content = args.get("content").and_then(|v| v.as_str()).unwrap_or("");
             let if_match_rev = args.get("ifMatchRev").and_then(|v| v.as_u64());
             let note = args.get("note").and_then(|v| v.as_str());
+            let disclosure = args.get("disclosure").and_then(|v| v.as_str());
             let force = args.get("force").and_then(|v| v.as_bool()).unwrap_or(false);
             let deps = args.get("dependsOn");
             let res = client
-                .put_file(
+                .put_file_with_options(
                     path,
                     content.as_bytes().to_vec(),
                     if_match_rev,
                     note,
                     force,
                     deps,
+                    disclosure,
                 )
                 .await?;
             let f = res.get("file").cloned().unwrap_or_else(|| res.clone());

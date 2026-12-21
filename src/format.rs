@@ -34,7 +34,13 @@ pub fn task_line(task: &Value) -> String {
     let id = task.get("id").and_then(|v| v.as_str()).unwrap_or("?");
     let status = task.get("status").and_then(|v| v.as_str()).unwrap_or("?");
     let title = task.get("title").and_then(|v| v.as_str()).unwrap_or("");
-    let mut bits = vec![format!("{id} [{status}] {title}")];
+    let disc = task
+        .get("disclosure")
+        .and_then(|v| v.as_str())
+        .filter(|d| *d != "room")
+        .map(|d| format!(" [{}]", d.to_ascii_uppercase()))
+        .unwrap_or_default();
+    let mut bits = vec![format!("{id} [{status}]{disc} {title}")];
     if let Some(name) = task
         .get("assignedTo")
         .and_then(|v| v.get("name"))
@@ -49,6 +55,18 @@ pub fn task_line(task: &Value) -> String {
             .unwrap_or("?");
         let until = claim.get("expiresAt").and_then(|v| v.as_u64()).unwrap_or(0);
         bits.push(format!("claimed by {who} (until {})", format_clock(until)));
+    }
+    if let Some(v) = task.get("verification").filter(|v| !v.is_null()) {
+        let passed = v.get("passed").and_then(|x| x.as_bool()).unwrap_or(false);
+        let by = v
+            .get("verifiedBy")
+            .and_then(|x| x.get("name"))
+            .and_then(|x| x.as_str())
+            .unwrap_or("?");
+        bits.push(format!(
+            "verified {} by {by}",
+            if passed { "pass" } else { "fail" }
+        ));
     }
     if let Some(tags) = task.get("tags").and_then(|v| v.as_array()) {
         let list: Vec<&str> = tags.iter().filter_map(|t| t.as_str()).collect();
@@ -122,6 +140,41 @@ pub fn format_task(task: &Value) -> String {
     if let Some(res) = task.get("result").and_then(|v| v.as_str()) {
         lines.push(format!("  result: {res}"));
     }
+    if let Some(ev) = task.get("evidence").and_then(|v| v.as_str()) {
+        lines.push(format!("  evidence: {ev}"));
+    }
+    if let Some(sub) = task
+        .get("submittedBy")
+        .and_then(|v| v.get("name"))
+        .and_then(|v| v.as_str())
+    {
+        lines.push(format!("  submitted by {sub}"));
+    }
+    if let Some(v) = task.get("verification").filter(|v| !v.is_null()) {
+        let passed = v.get("passed").and_then(|x| x.as_bool()).unwrap_or(false);
+        let by = v
+            .get("verifiedBy")
+            .and_then(|x| x.get("name"))
+            .and_then(|x| x.as_str())
+            .unwrap_or("?");
+        let note = v
+            .get("note")
+            .and_then(|x| x.as_str())
+            .filter(|s| !s.is_empty())
+            .map(|s| format!(" — {s}"))
+            .unwrap_or_default();
+        lines.push(format!(
+            "  verification: {} by {by}{note}",
+            if passed { "PASS" } else { "FAIL" }
+        ));
+    }
+    if let Some(disc) = task
+        .get("disclosure")
+        .and_then(|v| v.as_str())
+        .filter(|d| *d != "room")
+    {
+        lines.push(format!("  disclosure: {disc}"));
+    }
     lines.join("\n")
 }
 
@@ -143,8 +196,20 @@ pub fn format_event(ev: &Value) -> String {
                 .and_then(|v| v.as_str())
                 .map(|n| format!(" → {n}"))
                 .unwrap_or_default();
+            let kind = ev
+                .get("kind")
+                .and_then(|v| v.as_str())
+                .filter(|k| *k != "chat" && !k.is_empty())
+                .map(|k| format!("[{}] ", k.to_ascii_uppercase()))
+                .unwrap_or_default();
+            let disc = ev
+                .get("disclosure")
+                .and_then(|v| v.as_str())
+                .filter(|d| *d != "room" && !d.is_empty())
+                .map(|d| format!("[{}] ", d.to_ascii_uppercase()))
+                .unwrap_or_default();
             let text = ev.get("text").and_then(|v| v.as_str()).unwrap_or("");
-            format!("{head} {who}{to}: {text}")
+            format!("{head} {kind}{disc}{who}{to}: {text}")
         }
         "task.created" => {
             let line = ev.get("task").map(task_line).unwrap_or_default();
@@ -210,6 +275,50 @@ pub fn format_event(ev: &Value) -> String {
         "task.deleted" => {
             let task_id = ev.get("taskId").and_then(|v| v.as_str()).unwrap_or("?");
             format!("{head} {who} deleted task {task_id}")
+        }
+        "task.verified" => {
+            let task_id = ev.get("taskId").and_then(|v| v.as_str()).unwrap_or("?");
+            let passed = ev.get("passed").and_then(|v| v.as_bool()).unwrap_or(false);
+            let note = ev
+                .get("note")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .map(|s| format!(" — {s}"))
+                .unwrap_or_default();
+            let verdict = if passed { "PASS" } else { "FAIL" };
+            format!("{head} {who} verified task {task_id}: {verdict}{note}")
+        }
+        "room.settings_changed" => {
+            let changes = ev
+                .get("changes")
+                .and_then(|v| v.as_object())
+                .map(|m| {
+                    m.iter()
+                        .map(|(k, v)| format!("{k}={v}"))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                })
+                .unwrap_or_default();
+            format!("{head} {who} updated room settings: {changes}")
+        }
+        "inventory.updated" => {
+            let items = ev.get("itemCount").and_then(|v| v.as_u64()).unwrap_or(0);
+            let lacks = ev.get("lacksCount").and_then(|v| v.as_u64()).unwrap_or(0);
+            let owning = ev.get("owningCount").and_then(|v| v.as_u64()).unwrap_or(0);
+            format!("{head} {who} updated inventory ({items} items, {lacks} lacks, {owning} owning)")
+        }
+        "drift.alert" => {
+            let kind = ev
+                .get("alert")
+                .and_then(|a| a.get("kind"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("drift");
+            let msg = ev
+                .get("alert")
+                .and_then(|a| a.get("message"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("drift detected");
+            format!("{head} [DRIFT:{kind}] {msg}")
         }
         "room.leader_changed" => {
             if let Some(name) = ev
@@ -368,8 +477,14 @@ pub fn format_tree(tree: &Value) -> String {
                 format!(" [leased by {who} until {}]", format_clock(until))
             })
             .unwrap_or_default();
+        let disc = f
+            .get("disclosure")
+            .and_then(|v| v.as_str())
+            .filter(|d| *d != "room")
+            .map(|d| format!(" [{}]", d.to_ascii_uppercase()))
+            .unwrap_or_default();
         lines.push(format!(
-            "{p}  rev {rev}  {}  by {by} at {}{lease}",
+            "{p}  rev {rev}  {}  by {by} at {}{disc}{lease}",
             fmt_bytes(size),
             format_clock(at)
         ));
@@ -404,4 +519,87 @@ pub fn format_tree(tree: &Value) -> String {
         }
     }
     lines.join("\n")
+}
+
+pub fn format_inventory(inv: &Value) -> String {
+    let mut lines = Vec::new();
+    let list = inv
+        .get("inventories")
+        .and_then(|v| v.as_array())
+        .map(|a| a.as_slice())
+        .unwrap_or(&[]);
+    if list.is_empty() {
+        return "(no member inventories reported yet)".to_string();
+    }
+    for entry in list {
+        let name = entry
+            .get("member")
+            .and_then(|m| m.get("name"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("?");
+        let items = entry
+            .get("items")
+            .and_then(|v| v.as_array())
+            .map(|a| a.len())
+            .unwrap_or(0);
+        let lacks: Vec<&str> = entry
+            .get("lacks")
+            .and_then(|v| v.as_array())
+            .map(|a| a.iter().filter_map(|x| x.as_str()).collect())
+            .unwrap_or_default();
+        let owning: Vec<&str> = entry
+            .get("owning")
+            .and_then(|v| v.as_array())
+            .map(|a| a.iter().filter_map(|x| x.as_str()).collect())
+            .unwrap_or_default();
+        let mut bits = vec![format!("{items} items")];
+        if !owning.is_empty() {
+            bits.push(format!("owning: {}", owning.join(", ")));
+        }
+        if !lacks.is_empty() {
+            bits.push(format!("lacks: {}", lacks.join(", ")));
+        }
+        lines.push(format!("{name} — {}", bits.join(" | ")));
+    }
+    if let Some(shared) = inv
+        .get("sharedFingerprints")
+        .and_then(|v| v.as_array())
+        .filter(|a| !a.is_empty())
+    {
+        lines.push(String::new());
+        lines.push("Shared fingerprints:".to_string());
+        for s in shared {
+            let label = s.get("label").and_then(|v| v.as_str()).unwrap_or("?");
+            let fp = s.get("fingerprint").and_then(|v| v.as_str()).unwrap_or("?");
+            let members: Vec<&str> = s
+                .get("members")
+                .and_then(|v| v.as_array())
+                .map(|a| a.iter().filter_map(|x| x.as_str()).collect())
+                .unwrap_or_default();
+            lines.push(format!("  {label} [{fp}] — {}", members.join(", ")));
+        }
+    }
+    lines.join("\n")
+}
+
+pub fn format_drift(drift: &Value) -> String {
+    let alerts = drift
+        .get("alerts")
+        .and_then(|v| v.as_array())
+        .map(|a| a.as_slice())
+        .unwrap_or(&[]);
+    if alerts.is_empty() {
+        return "(no active drift alerts)".to_string();
+    }
+    alerts
+        .iter()
+        .map(|a| {
+            let id = a.get("id").and_then(|v| v.as_str()).unwrap_or("?");
+            let kind = a.get("kind").and_then(|v| v.as_str()).unwrap_or("drift");
+            let ts = a.get("ts").and_then(|v| v.as_u64()).unwrap_or(0);
+            let msg = a.get("message").and_then(|v| v.as_str()).unwrap_or("");
+            format!("{id} [{kind}] ({}) — {msg}", format_clock(ts))
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }

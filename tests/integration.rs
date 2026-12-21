@@ -548,7 +548,7 @@ async fn mcp_apps_widgets_resources_prompts_and_structured_output() {
     );
 
     let tools = by_id(2)["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 26);
+    assert_eq!(tools.len(), 30);
     for t in tools {
         assert!(t["title"].is_string(), "missing title on {}", t["name"]);
         assert_eq!(t["outputSchema"]["type"], "object", "missing outputSchema on {}", t["name"]);
@@ -920,4 +920,552 @@ async fn cli_smoke_test_two_friends() {
     assert!(run_cli(ha.clone(), vec!["mcp-config".into()]).await.unwrap().contains("mcpServers"));
 
     fx.hub.shutdown().await;
+}
+
+#[tokio::test]
+async fn harmony_evidence_gated_verification_and_self_verify_block() {
+    let fx = setup_room(None, true).await;
+
+    // Leader/owner enables requireVerification; regular peer in peer mode cannot.
+    assert_eq!(
+        fx.alice.update_settings(Some(true), None).await.unwrap_err().status,
+        403
+    );
+    let st = fx.admin.update_settings(Some(true), None).await.unwrap();
+    assert_eq!(st["requireVerification"], true);
+
+    let t = fx
+        .alice
+        .create_task("Ship auth middleware", Some("JWT check"), None, None)
+        .await
+        .unwrap();
+    let tid = t["id"].as_str().unwrap();
+    fx.bob.claim_task(tid, Some(60)).await.unwrap();
+
+    // Direct done is blocked when requireVerification=true.
+    let blocked = fx
+        .bob
+        .update_task(tid, json!({ "status": "done", "result": "done!" }))
+        .await
+        .unwrap_err();
+    assert_eq!(blocked.status, 409);
+    assert!(blocked.message.contains("pending_review"));
+
+    // Submit pending_review with evidence.
+    let sub = fx
+        .bob
+        .update_task(
+            tid,
+            json!({
+                "status": "pending_review",
+                "result": "Implemented JWT verify",
+                "evidence": "cargo test auth: 14 passed"
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sub["status"], "pending_review");
+    assert_eq!(sub["submittedBy"]["name"], "bob");
+    assert_eq!(sub["evidence"], "cargo test auth: 14 passed");
+
+    // Self-verification is blocked.
+    let self_err = fx
+        .bob
+        .verify_task(tid, true, Some("looks good to me"), None)
+        .await
+        .unwrap_err();
+    assert_eq!(self_err.status, 409);
+
+    // Peer rejection returns task to in_progress (still claimed by bob).
+    let rej = fx
+        .carol
+        .verify_task(tid, false, Some("Missing exp claim check"), None)
+        .await
+        .unwrap();
+    assert_eq!(rej["status"], "in_progress");
+    assert_eq!(rej["verification"]["passed"], false);
+
+    // Resubmit & peer approval marks done and clears claim.
+    fx.bob
+        .update_task(tid, json!({ "status": "pending_review", "evidence": "cargo test auth: 15 passed" }))
+        .await
+        .unwrap();
+    let ok = fx
+        .alice
+        .verify_task(tid, true, Some("Verified locally"), Some("sha256:abc"))
+        .await
+        .unwrap();
+    assert_eq!(ok["status"], "done");
+    assert!(ok["claim"].is_null());
+    assert_eq!(ok["verification"]["passed"], true);
+    assert_eq!(ok["verification"]["verifiedBy"]["name"], "alice");
+
+    fx.hub.shutdown().await;
+}
+
+#[tokio::test]
+async fn harmony_message_kinds_lessons_and_inventory_fingerprints() {
+    let fx = setup_room(None, true).await;
+
+    // Structured message kinds + invalid kind rejected.
+    assert_eq!(
+        fx.alice
+            .post_message_with_options("bad", None, None, Some("bogus"), None, None)
+            .await
+            .unwrap_err()
+            .status,
+        400
+    );
+    fx.alice
+        .post_message_with_options(
+            "POST /users returns { id, email }",
+            None,
+            None,
+            Some("contract"),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    fx.bob
+        .post_message_with_options(
+            "Avoid holding std Mutex across .await",
+            None,
+            None,
+            Some("lesson"),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+    let contracts = fx
+        .carol
+        .list_messages(&[("kind", "contract".into())])
+        .await
+        .unwrap();
+    assert_eq!(contracts["messages"].as_array().unwrap().len(), 1);
+    assert_eq!(contracts["messages"][0]["kind"], "contract");
+
+    let lessons = fx.carol.lessons(Some(20)).await.unwrap();
+    assert_eq!(lessons["lessons"].as_array().unwrap().len(), 1);
+    assert!(lessons["lessons"][0]["text"].as_str().unwrap().contains("Mutex"));
+
+    // Context-fingerprint back-channel: 8-byte SHA-256 hex (16 chars)
+    let inv_a = fx
+        .alice
+        .set_inventory(
+            vec![
+                json!({ "label": "api-schema", "text": "GET /items -> Item[]" }),
+                json!({ "label": "alice-draft", "text": "internal notes A" }),
+            ],
+            vec!["db-migrations".into()],
+            vec!["api/".into()],
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        inv_a["inventory"]["items"][0]["fingerprint"]
+            .as_str()
+            .unwrap()
+            .len(),
+        16
+    );
+
+    let inv_b = fx
+        .bob
+        .set_inventory(
+            vec![
+                json!({ "label": "api-schema-copy", "text": "GET /items -> Item[]" }),
+                json!({ "label": "db-migrations", "text": "CREATE TABLE items..." }),
+            ],
+            vec!["alice-draft".into()],
+            vec!["db/".into()],
+        )
+        .await
+        .unwrap();
+    let shared = inv_b["sharedFingerprints"].as_array().unwrap();
+    assert_eq!(shared.len(), 1);
+    assert_eq!(shared[0]["members"][0], "alice");
+    let unique = inv_b["uniqueToMe"].as_array().unwrap();
+    assert_eq!(unique.len(), 1);
+    assert_eq!(unique[0]["label"], "db-migrations");
+    let missing = inv_b["othersMissing"].as_array().unwrap();
+    assert_eq!(missing.len(), 1);
+    assert_eq!(missing[0]["member"], "alice");
+    assert_eq!(missing[0]["lacks"], "db-migrations");
+
+    let room_inv = fx.carol.get_inventory().await.unwrap();
+    assert_eq!(room_inv["inventories"].as_array().unwrap().len(), 2);
+    assert_eq!(room_inv["sharedFingerprints"].as_array().unwrap().len(), 1);
+
+    fx.hub.shutdown().await;
+}
+
+#[tokio::test]
+async fn harmony_drift_detectors_cooldown_and_clear() {
+    let fx = setup_room(None, true).await;
+
+    // 1. file_conflict_loop (>= 2 conflicts on same path in 10m)
+    fx.alice
+        .put_file("shared/config.toml", b"v = 1\n".to_vec(), Some(0), None, false, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        fx.bob
+            .put_file("shared/config.toml", b"v = 2\n".to_vec(), Some(0), None, false, None)
+            .await
+            .unwrap_err()
+            .status,
+        409
+    );
+    assert!(fx.alice.list_drift().await.unwrap()["alerts"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    assert_eq!(
+        fx.bob
+            .put_file("shared/config.toml", b"v = 3\n".to_vec(), Some(0), None, false, None)
+            .await
+            .unwrap_err()
+            .status,
+        409
+    );
+    // 3rd conflict on same path hits cooldown — still only 1 alert for that path.
+    assert_eq!(
+        fx.bob
+            .put_file("shared/config.toml", b"v = 4\n".to_vec(), Some(0), None, false, None)
+            .await
+            .unwrap_err()
+            .status,
+        409
+    );
+
+    // 2. duplicate_task (Jaccard >= 0.6)
+    fx.alice
+        .create_task("Refactor authentication middleware tokens", None, None, None)
+        .await
+        .unwrap();
+    let dup = fx
+        .bob
+        .create_task("Refactor authentication middleware", None, None, None)
+        .await
+        .unwrap();
+    assert_eq!(dup["driftAlert"]["kind"], "duplicate_task");
+
+    // 3. message_loop (6 consecutive ping-pong messages with zero progress events)
+    for i in 0..3 {
+        fx.alice.post_message(&format!("turn a{i}"), None, None).await.unwrap();
+        fx.bob.post_message(&format!("turn b{i}"), None, None).await.unwrap();
+    }
+
+    let alerts = fx.alice.list_drift().await.unwrap()["alerts"]
+        .as_array()
+        .cloned()
+        .unwrap();
+    assert_eq!(alerts.len(), 3);
+    assert!(alerts.iter().any(|a| a["kind"] == "file_conflict_loop"));
+    assert!(alerts.iter().any(|a| a["kind"] == "duplicate_task"));
+    assert!(alerts.iter().any(|a| a["kind"] == "message_loop"));
+
+    // Non-leader cannot clear drift; leader/admin can.
+    assert_eq!(fx.bob.clear_drift().await.unwrap_err().status, 403);
+    fx.alice.claim_leader().await.unwrap();
+    let cleared = fx.alice.clear_drift().await.unwrap();
+    assert_eq!(cleared["cleared"], 3);
+    assert!(fx.bob.list_drift().await.unwrap()["alerts"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+
+    fx.hub.shutdown().await;
+}
+
+#[tokio::test]
+async fn harmony_disclosure_enforcement_messages_tasks_and_files() {
+    let fx = setup_room(None, true).await;
+
+    // Messages: private hidden from non-actor/non-to; summary-only redacted to summary.
+    fx.alice
+        .post_message_with_options(
+            "TOP SECRET KEY 12345",
+            Some("bob"),
+            None,
+            Some("chat"),
+            Some("private"),
+            None,
+        )
+        .await
+        .unwrap();
+    fx.alice
+        .post_message_with_options(
+            "RAW STACK TRACE: secret_internal_token",
+            None,
+            None,
+            Some("blocker"),
+            Some("summary-only"),
+            Some("Auth panic on missing header"),
+        )
+        .await
+        .unwrap();
+
+    // Carol sees neither the private DM nor the raw summary-only text.
+    let carol_msgs = fx.carol.list_messages(&[]).await.unwrap()["messages"]
+        .as_array()
+        .cloned()
+        .unwrap();
+    assert_eq!(carol_msgs.len(), 1);
+    assert_eq!(carol_msgs[0]["text"], "Auth panic on missing header");
+    assert_eq!(carol_msgs[0]["redacted"], true);
+
+    // Bob (DM recipient) DOES see alice's private DM; Alice (author) sees raw summary-only.
+    let bob_msgs = fx.bob.list_messages(&[]).await.unwrap()["messages"]
+        .as_array()
+        .cloned()
+        .unwrap();
+    assert!(bob_msgs.iter().any(|m| m["text"] == "TOP SECRET KEY 12345"));
+    let alice_msgs = fx.alice.list_messages(&[]).await.unwrap()["messages"]
+        .as_array()
+        .cloned()
+        .unwrap();
+    assert!(alice_msgs
+        .iter()
+        .any(|m| m["text"] == "RAW STACK TRACE: secret_internal_token"));
+
+    // Tasks: private hidden from carol; summary-only hides details/result/evidence.
+    let priv_t = fx
+        .alice
+        .create_task_with_options(
+            "Private task",
+            Some("secret details"),
+            None,
+            Some("bob"),
+            Some("secret ev"),
+            Some("private"),
+        )
+        .await
+        .unwrap();
+    let sum_t = fx
+        .alice
+        .create_task_with_options(
+            "Summary task",
+            Some("raw sensitive details"),
+            None,
+            None,
+            Some("raw sensitive ev"),
+            Some("summary-only"),
+        )
+        .await
+        .unwrap();
+    let carol_tasks = fx.carol.tasks(&[]).await.unwrap();
+    assert!(!carol_tasks.iter().any(|t| t["id"] == priv_t["id"]));
+    let seen_sum = carol_tasks.iter().find(|t| t["id"] == sum_t["id"]).unwrap();
+    assert_eq!(seen_sum["details"], "[summary-only]");
+    assert!(seen_sum["evidence"].is_null());
+    assert_eq!(seen_sum["redacted"], true);
+    assert_eq!(fx.bob.tasks(&[]).await.unwrap().iter().filter(|t| t["id"] == priv_t["id"]).count(), 1);
+    assert_eq!(
+        fx.carol
+            .update_task(priv_t["id"].as_str().unwrap(), json!({ "note": "snooping" }))
+            .await
+            .unwrap_err()
+            .status,
+        403
+    );
+
+    // Workspace files: private hidden in tree/search & 403 on read; summary-only visible in tree but raw read/search blocked.
+    fx.alice
+        .put_file_with_options(
+            "secrets/priv.txt",
+            b"PRIVATE_NEEDLE".to_vec(),
+            Some(0),
+            Some("my secret"),
+            false,
+            None,
+            Some("private"),
+        )
+        .await
+        .unwrap();
+    fx.alice
+        .put_file_with_options(
+            "docs/summary.txt",
+            b"SUMMARY_NEEDLE".to_vec(),
+            Some(0),
+            Some("High-level design note"),
+            false,
+            None,
+            Some("summary-only"),
+        )
+        .await
+        .unwrap();
+
+    let carol_tree = fx.carol.tree(None).await.unwrap();
+    let carol_files = carol_tree["files"].as_array().unwrap();
+    assert!(!carol_files.iter().any(|f| f["path"] == "secrets/priv.txt"));
+    let sum_meta = carol_files.iter().find(|f| f["path"] == "docs/summary.txt").unwrap();
+    assert_eq!(sum_meta["note"], "High-level design note");
+    assert_eq!(sum_meta["redacted"], true);
+    assert_eq!(fx.carol.get_file("secrets/priv.txt", None).await.unwrap_err().status, 403);
+    assert_eq!(fx.carol.get_file("docs/summary.txt", None).await.unwrap_err().status, 403);
+    assert!(fx.carol.search("NEEDLE", None).await.unwrap()["matches"].as_array().unwrap().is_empty());
+    // Author & admin still read raw content.
+    assert_eq!(fx.alice.get_file("secrets/priv.txt", None).await.unwrap().data, b"PRIVATE_NEEDLE");
+    assert_eq!(fx.admin.get_file("docs/summary.txt", None).await.unwrap().data, b"SUMMARY_NEEDLE");
+
+    fx.hub.shutdown().await;
+}
+
+#[tokio::test]
+async fn vercel_upstash_redis_rest_sync_and_blobs() {
+    use agent_talk::redis_backend::RedisBackend;
+    use agent_talk::store::{AuthActor, HubStore};
+    use axum::extract::State as AxState;
+    use axum::routing::post;
+    use axum::{Json, Router};
+    use std::collections::HashMap;
+    use tokio::net::TcpListener;
+
+    #[derive(Default)]
+    struct MockRedis {
+        strings: HashMap<String, String>,
+        lists: HashMap<String, Vec<String>>,
+    }
+
+    fn exec_cmd(db: &mut MockRedis, cmd: &[Value]) -> Value {
+        let op = cmd.first().and_then(|v| v.as_str()).unwrap_or("").to_ascii_uppercase();
+        let key = cmd.get(1).and_then(|v| v.as_str()).unwrap_or("").to_string();
+        match op.as_str() {
+            "GET" => db.strings.get(&key).cloned().map(Value::String).unwrap_or(Value::Null),
+            "SET" => {
+                let val = cmd.get(2).and_then(|v| v.as_str()).unwrap_or("").to_string();
+                db.strings.insert(key, val);
+                Value::String("OK".to_string())
+            }
+            "DEL" => {
+                let removed = db.strings.remove(&key).is_some() || db.lists.remove(&key).is_some();
+                json!(if removed { 1 } else { 0 })
+            }
+            "INCR" => {
+                let cur = db
+                    .strings
+                    .get(&key)
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .unwrap_or(0)
+                    + 1;
+                db.strings.insert(key, cur.to_string());
+                json!(cur)
+            }
+            "RPUSH" => {
+                let list = db.lists.entry(key).or_default();
+                for item in cmd.iter().skip(2) {
+                    if let Some(s) = item.as_str() {
+                        list.push(s.to_string());
+                    }
+                }
+                json!(list.len())
+            }
+            "LRANGE" => {
+                let items = db.lists.get(&key).cloned().unwrap_or_default();
+                Value::Array(items.into_iter().map(Value::String).collect())
+            }
+            _ => Value::Null,
+        }
+    }
+
+    async fn handle_cmd(
+        AxState(db): AxState<Arc<std::sync::Mutex<MockRedis>>>,
+        Json(cmd): Json<Vec<Value>>,
+    ) -> Json<Value> {
+        let mut g = db.lock().unwrap();
+        Json(json!({ "result": exec_cmd(&mut g, &cmd) }))
+    }
+
+    async fn handle_pipeline(
+        AxState(db): AxState<Arc<std::sync::Mutex<MockRedis>>>,
+        Json(cmds): Json<Vec<Vec<Value>>>,
+    ) -> Json<Value> {
+        let mut g = db.lock().unwrap();
+        let res: Vec<Value> = cmds
+            .iter()
+            .map(|c| json!({ "result": exec_cmd(&mut g, c) }))
+            .collect();
+        Json(Value::Array(res))
+    }
+
+    let db = Arc::new(std::sync::Mutex::new(MockRedis::default()));
+    let app = Router::new()
+        .route("/", post(handle_cmd))
+        .route("/pipeline", post(handle_pipeline))
+        .with_state(db);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let redis = Arc::new(RedisBackend::new(
+        format!("http://127.0.0.1:{port}"),
+        "mock-token",
+        "test-prefix",
+    ));
+
+    // Instance A creates room, invite, member, message, and binary workspace file, then flushes.
+    let dir_a = TempDir::new("redis-a");
+    let store_a = HubStore::open_with_redis(
+        dir_a.path(),
+        "vercel-hub",
+        Some("admin_secret_123".to_string()),
+        1024 * 1024,
+        redis.clone(),
+    )
+    .await
+    .unwrap();
+    let rm = store_a.create_room("serverless", true).unwrap();
+    let rid = rm["id"].as_str().unwrap().to_string();
+    let inv = store_a
+        .create_invite(&rid, Some("https://example.vercel.app".to_string()), Some(1.0), None, &AuthActor::admin())
+        .unwrap();
+    let joined = store_a.join_with_invite(inv["invite"].as_str().unwrap(), "zoe").unwrap();
+    let zoe_actor = store_a.authenticate(joined["token"].as_str().unwrap()).unwrap();
+    store_a
+        .post_message(&rid, &zoe_actor, "hello from instance A", None, None, Some("contract"), None, None)
+        .unwrap();
+    let payload = vec![0xde, 0xad, 0x00, 0xbe, 0xef];
+    let put = store_a
+        .put_file(&rid, "bin/data.bin", &payload, &zoe_actor, Some(0), "init blob", false, None, Some("room"))
+        .unwrap();
+    let sha = put["sha256"].as_str().unwrap().to_string();
+    store_a.flush_to_redis(&redis).await.unwrap();
+
+    // Instance B (fresh empty temp dir simulating cold Vercel instance) hydrates from Redis.
+    let dir_b = TempDir::new("redis-b");
+    let store_b = HubStore::open_with_redis(
+        dir_b.path(),
+        "vercel-hub",
+        Some("admin_secret_123".to_string()),
+        1024 * 1024,
+        redis.clone(),
+    )
+    .await
+    .unwrap();
+    let zoe_b = store_b.authenticate(joined["token"].as_str().unwrap()).unwrap();
+    assert_eq!(zoe_b.name, "zoe");
+    let msgs = store_b
+        .list_messages(
+            &rid,
+            &agent_talk::store::EventQuery {
+                viewer: Some(zoe_b.clone()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(msgs["messages"][0]["text"], "hello from instance A");
+    assert_eq!(msgs["messages"][0]["kind"], "contract");
+
+    // Fetch blob lazily from Redis into Instance B's cache and read it intact.
+    store_b.ensure_blob(&rid, &sha, &redis).await.unwrap();
+    let blob = store_b.get_file(&rid, "bin/data.bin", None, Some(&zoe_b)).unwrap();
+    assert_eq!(blob.data, payload);
+
+    srv.abort();
 }

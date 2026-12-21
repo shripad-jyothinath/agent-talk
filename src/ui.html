@@ -113,8 +113,10 @@
   .card-actions { display: flex; gap: 5px; flex-wrap: wrap; margin-top: 6px; }
   .status-open { color: var(--accent); }
   .status-in_progress { color: var(--amber); }
+  .status-pending_review { color: #b794f4; }
   .status-blocked { color: var(--red); }
   .status-done { color: var(--green); }
+  #drift-banner { margin: 8px 14px 0; padding: 8px 10px; border-radius: 8px; background: rgba(255,107,107,0.12); border: 1px solid rgba(255,107,107,0.45); color: #ffb3b3; font-size: 12px; display: flex; align-items: center; justify-content: space-between; gap: 8px; }
   .file-row { padding: 6px 8px; border-radius: 6px; cursor: pointer; font-family: var(--mono); font-size: 12px; display: flex; justify-content: space-between; gap: 6px; border: 1px solid transparent; }
   .file-row:hover { background: var(--panel-2); border-color: var(--border); }
   .file-editor { display: flex; flex-direction: column; gap: 6px; margin-top: 8px; }
@@ -188,6 +190,11 @@
         <select id="leader-select" class="grow"></select>
         <button type="button" class="small" id="btn-set-leader">Set</button>
       </div>
+      <div style="margin-top:8px">
+        <label class="muted" style="display:flex;align-items:center;gap:6px;cursor:pointer;font-size:12px">
+          <input type="checkbox" id="chk-require-verify"> Require peer verify before done
+        </label>
+      </div>
     </div>
     <div class="section hidden" id="invite-section">
       <div class="section-title"><span>Invites (owner)</span></div>
@@ -215,11 +222,27 @@
         </label>
       </div>
     </div>
+    <div id="drift-banner" class="hidden"></div>
     <div id="feed" class="scroll"></div>
     <form class="composer" id="msg-form">
       <div class="row">
-        <select id="msg-to" style="max-width:170px">
+        <select id="msg-to" style="max-width:140px">
           <option value="">To: Everyone</option>
+        </select>
+        <select id="msg-kind" style="max-width:115px">
+          <option value="chat">chat</option>
+          <option value="proposal">proposal</option>
+          <option value="contract">contract</option>
+          <option value="claim">claim</option>
+          <option value="blocker">blocker</option>
+          <option value="review">review</option>
+          <option value="lesson">lesson</option>
+          <option value="handoff">handoff</option>
+        </select>
+        <select id="msg-disclosure" style="max-width:120px">
+          <option value="room">room</option>
+          <option value="summary-only">summary-only</option>
+          <option value="private">private</option>
         </select>
         <input id="status-input" class="grow" placeholder="Set your activity status (Enter to update)">
         <button type="button" class="small" id="btn-status">Update</button>
@@ -236,6 +259,7 @@
       <div class="tabs" style="margin:0;flex:1">
         <button type="button" class="tab active" id="rtab-tasks" style="padding:5px">Tasks</button>
         <button type="button" class="tab" id="rtab-files" style="padding:5px">Workspace</button>
+        <button type="button" class="tab" id="rtab-inv" style="padding:5px">Inventory</button>
       </div>
     </div>
     <div id="tasks-pane" class="scroll" style="padding:12px">
@@ -261,12 +285,20 @@
         </div>
         <textarea id="ed-content" placeholder="File content..."></textarea>
         <input id="ed-note" placeholder="Intent note (why this change?)">
+        <select id="ed-disclosure" style="max-width:170px">
+          <option value="room">Disclosure: room</option>
+          <option value="summary-only">Disclosure: summary-only</option>
+          <option value="private">Disclosure: private</option>
+        </select>
         <div class="row">
           <button type="button" class="primary small" id="btn-save-file">Save</button>
           <button type="button" class="danger small" id="btn-delete-file">Delete</button>
           <button type="button" class="small" id="btn-close-editor">Close</button>
         </div>
       </div>
+    </div>
+    <div id="inv-pane" class="scroll hidden" style="padding:12px">
+      <div id="inv-list"></div>
     </div>
   </section>
 </div>
@@ -286,6 +318,9 @@
     tasks: [],
     files: [],
     leases: [],
+    alerts: [],
+    inventories: [],
+    sharedFingerprints: [],
     editingRev: null,
     abortCtrl: null,
     chatOnly: false,
@@ -407,14 +442,17 @@
   $('btn-logout').onclick = clearSession;
 
   // Right pane tabs
-  $('rtab-tasks').onclick = () => {
-    $('rtab-tasks').classList.add('active'); $('rtab-files').classList.remove('active');
-    $('tasks-pane').classList.remove('hidden'); $('files-pane').classList.add('hidden');
-  };
-  $('rtab-files').onclick = () => {
-    $('rtab-files').classList.add('active'); $('rtab-tasks').classList.remove('active');
-    $('files-pane').classList.remove('hidden'); $('tasks-pane').classList.add('hidden');
-  };
+  function setRightTab(which) {
+    $('rtab-tasks').classList.toggle('active', which === 'tasks');
+    $('rtab-files').classList.toggle('active', which === 'files');
+    $('rtab-inv').classList.toggle('active', which === 'inv');
+    $('tasks-pane').classList.toggle('hidden', which !== 'tasks');
+    $('files-pane').classList.toggle('hidden', which !== 'files');
+    $('inv-pane').classList.toggle('hidden', which !== 'inv');
+  }
+  $('rtab-tasks').onclick = () => setRightTab('tasks');
+  $('rtab-files').onclick = () => setRightTab('files');
+  $('rtab-inv').onclick = () => setRightTab('inv');
 
   $('chk-chat-only').onchange = () => { state.chatOnly = $('chk-chat-only').checked; renderFeed(); };
 
@@ -473,12 +511,14 @@
     if (state.abortCtrl) { state.abortCtrl.abort(); state.abortCtrl = null; }
     state.events = []; state.lastSeq = 0;
     const base = '/api/rooms/' + encodeURIComponent(state.roomId);
-    const [room, memRes, evRes, taskRes, treeRes] = await Promise.all([
+    const [room, memRes, evRes, taskRes, treeRes, driftRes, invRes] = await Promise.all([
       api('GET', base),
       api('GET', base + '/members'),
       api('GET', base + '/events?limit=200'),
       api('GET', base + '/tasks'),
       api('GET', base + '/workspace/tree'),
+      api('GET', base + '/drift'),
+      api('GET', base + '/inventory'),
     ]);
     state.room = room;
     state.members = memRes.members || [];
@@ -487,35 +527,66 @@
     state.tasks = taskRes.tasks || [];
     state.files = treeRes.files || [];
     state.leases = treeRes.leases || [];
+    state.alerts = driftRes.alerts || [];
+    state.inventories = invRes.inventories || [];
+    state.sharedFingerprints = invRes.sharedFingerprints || [];
     renderAll();
     startStream();
   }
 
   async function refreshSide() {
     const base = '/api/rooms/' + encodeURIComponent(state.roomId);
-    const [room, memRes, taskRes, treeRes] = await Promise.all([
+    const [room, memRes, taskRes, treeRes, driftRes, invRes] = await Promise.all([
       api('GET', base),
       api('GET', base + '/members'),
       api('GET', base + '/tasks'),
       api('GET', base + '/workspace/tree'),
+      api('GET', base + '/drift'),
+      api('GET', base + '/inventory'),
     ]);
     state.room = room;
     state.members = memRes.members || [];
     state.tasks = taskRes.tasks || [];
     state.files = treeRes.files || [];
     state.leases = treeRes.leases || [];
+    state.alerts = driftRes.alerts || [];
+    state.inventories = invRes.inventories || [];
+    state.sharedFingerprints = invRes.sharedFingerprints || [];
     renderHeader();
+    renderDrift();
     renderMembers();
     renderTasks();
     renderFiles();
+    renderInventory();
   }
 
   function renderAll() {
     renderHeader();
+    renderDrift();
     renderMembers();
     renderFeed();
     renderTasks();
     renderFiles();
+    renderInventory();
+  }
+
+  function renderDrift() {
+    const elBox = $('drift-banner');
+    elBox.textContent = '';
+    if (!state.alerts.length) { elBox.classList.add('hidden'); return; }
+    elBox.classList.remove('hidden');
+    const latest = state.alerts[state.alerts.length - 1];
+    elBox.appendChild(el('span', { text: 'Drift alert (' + state.alerts.length + '): ' + (latest.message || latest.kind) }));
+    const isAdmin = state.me && state.me.type === 'admin';
+    const isLeader = state.me && state.me.type === 'member' && state.room && state.room.leader && state.room.leader.memberId === state.me.member.id;
+    if (isAdmin || isLeader) {
+      elBox.appendChild(el('button', { className: 'small', text: 'Clear', onclick: async () => {
+        try {
+          await api('POST', '/api/rooms/' + encodeURIComponent(state.roomId) + '/drift/clear', { body: {} });
+          await refreshSide();
+        } catch (err) { alert(err.message); }
+      }}));
+    }
   }
 
   function renderHeader() {
@@ -527,6 +598,9 @@
     const pill = $('mode-pill');
     const isAdmin = state.me && state.me.type === 'admin';
     const isLeader = state.me && state.me.type === 'member' && r.leader && r.leader.memberId === state.me.member.id;
+    const chk = $('chk-require-verify');
+    chk.checked = Boolean(r.requireVerification);
+    chk.disabled = !(isAdmin || isLeader);
     if (r.leader) {
       pill.textContent = 'Leader: ' + r.leader.memberName;
       pill.className = 'pill leader';
@@ -583,6 +657,7 @@
       case 'task.updated': return who + ' updated task ' + ev.taskId + (ev.changes && ev.changes.status ? ' → ' + ev.changes.status : '');
       case 'task.released': return who + ' released task ' + ev.taskId;
       case 'task.deleted': return who + ' deleted task ' + ev.taskId;
+      case 'task.verified': return who + ' verified task ' + ev.taskId + ': ' + (ev.passed ? 'PASS' : 'FAIL');
       case 'file.put': return who + ' wrote ' + ev.path + ' (rev ' + ev.rev + ')' + (ev.note ? ' — ' + ev.note : '');
       case 'file.deleted': return who + ' deleted ' + ev.path;
       case 'file.moved': return who + ' moved ' + ev.from + ' → ' + ev.to;
@@ -592,6 +667,9 @@
       case 'member.joined': return who + ' joined the room';
       case 'member.status': return who + (ev.activity ? ' is now: ' + ev.activity : ' is idle');
       case 'room.leader_changed': return ev.leader ? who + ' appointed ' + ev.leader.name + ' as leader' : who + ' switched room to leaderless peer mode';
+      case 'room.settings_changed': return who + ' updated room settings';
+      case 'inventory.updated': return who + ' updated context inventory (' + (ev.itemCount || 0) + ' items)';
+      case 'drift.alert': return '[DRIFT] ' + ((ev.alert && ev.alert.message) || 'drift detected');
       default: return who + ' ' + ev.type;
     }
   }
@@ -609,6 +687,8 @@
           el('div', { className: 'ev' + (ev.to ? ' dm' : '') },
             el('div', { className: 'ev-head' },
               el('span', { className: 'ev-who', text: who + toTag }),
+              ev.kind && ev.kind !== 'chat' ? el('span', { className: 'badge', text: ev.kind }) : null,
+              ev.disclosure && ev.disclosure !== 'room' ? el('span', { className: 'badge leader', text: ev.disclosure }) : null,
               el('span', { text: fmtTime(ev.ts) }),
               el('span', { className: 'ev-seq', text: '#' + ev.seq }),
             ),
@@ -652,7 +732,14 @@
           try { await api('POST', base + encodeURIComponent(t.id) + '/release', { body: {} }); } catch (err) { alert(err.message); }
         }}));
       }
-      if (t.status !== 'done') {
+      if (t.status === 'pending_review') {
+        actions.push(el('button', { className: 'small primary', text: 'Verify', onclick: async () => {
+          try { await api('POST', base + encodeURIComponent(t.id) + '/verify', { body: { passed: true } }); } catch (err) { alert(err.message); }
+        }}));
+        actions.push(el('button', { className: 'small danger', text: 'Reject', onclick: async () => {
+          try { await api('POST', base + encodeURIComponent(t.id) + '/verify', { body: { passed: false, note: 'Needs changes' } }); } catch (err) { alert(err.message); }
+        }}));
+      } else if (t.status !== 'done') {
         actions.push(el('button', { className: 'small primary', text: 'Done', onclick: async () => {
           try { await api('PATCH', base + encodeURIComponent(t.id), { body: { status: 'done' } }); } catch (err) { alert(err.message); }
         }}));
@@ -663,11 +750,46 @@
             el('span', { className: 'status-' + t.status, text: '[' + t.status + '] ' }),
             t.title
           ),
-          el('div', { className: 'card-meta', text: meta.join(' · ') }),
+          el('div', { className: 'card-meta', text: meta.join(' · ') + (t.disclosure && t.disclosure !== 'room' ? ' · ' + t.disclosure : '') }),
+          t.evidence ? el('div', { className: 'muted', text: 'Evidence: ' + t.evidence }) : null,
           t.result ? el('div', { className: 'muted', text: 'Result: ' + t.result }) : null,
+          t.verification ? el('div', { className: 'muted', text: 'Verified: ' + (t.verification.passed ? 'PASS' : 'FAIL') + ' by ' + ((t.verification.verifiedBy && t.verification.verifiedBy.name) || '?') }) : null,
           el('div', { className: 'card-actions' }, ...actions)
         )
       );
+    }
+  }
+
+  function renderInventory() {
+    const list = $('inv-list');
+    list.textContent = '';
+    if (!state.inventories.length) {
+      list.appendChild(el('div', { className: 'muted', text: 'No context inventories reported yet. Agents post compact 8-byte SHA-256 fingerprints here.' }));
+      return;
+    }
+    for (const inv of state.inventories) {
+      const who = (inv.member && inv.member.name) || '?';
+      const items = Array.isArray(inv.items) ? inv.items : [];
+      const owning = Array.isArray(inv.owning) ? inv.owning : [];
+      const lacks = Array.isArray(inv.lacks) ? inv.lacks : [];
+      list.appendChild(
+        el('div', { className: 'card' },
+          el('div', { className: 'card-title', text: who + ' (' + items.length + ' items)' }),
+          owning.length ? el('div', { className: 'card-meta', text: 'Owning: ' + owning.join(', ') }) : null,
+          lacks.length ? el('div', { className: 'card-meta', text: 'Lacks: ' + lacks.join(', ') }) : null
+        )
+      );
+    }
+    if (state.sharedFingerprints.length) {
+      list.appendChild(el('div', { className: 'section-title', text: 'Shared Fingerprints' }));
+      for (const s of state.sharedFingerprints) {
+        list.appendChild(
+          el('div', { className: 'file-row' },
+            el('span', { text: s.label + ' [' + s.fingerprint + ']' }),
+            el('span', { className: 'muted', text: (s.members || []).join(', ') })
+          )
+        );
+      }
     }
   }
 
@@ -684,7 +806,7 @@
       list.appendChild(
         el('div', { className: 'file-row', onclick: () => openFile(f.path) },
           el('span', { text: f.path }),
-          el('span', { className: 'muted', text: 'r' + f.rev + (f.lease ? ' 🔒' + f.lease.memberName : '') })
+          el('span', { className: 'muted', text: 'r' + f.rev + (f.disclosure && f.disclosure !== 'room' ? ' · ' + f.disclosure : '') + (f.lease ? ' 🔒' + f.lease.memberName : '') })
         )
       );
     }
@@ -718,7 +840,8 @@
     const filePath = $('ed-path').value.trim();
     if (!filePath) return alert('Enter a file path');
     const note = $('ed-note').value.trim();
-    const qs = 'path=' + encodeURIComponent(filePath) + (note ? '&note=' + encodeURIComponent(note) : '');
+    const disclosure = $('ed-disclosure').value || 'room';
+    const qs = 'path=' + encodeURIComponent(filePath) + (note ? '&note=' + encodeURIComponent(note) : '') + '&disclosure=' + encodeURIComponent(disclosure);
     const headers = {};
     if (state.editingRev !== null) headers['X-AgentTalk-If-Match-Rev'] = String(state.editingRev);
     try {
@@ -748,9 +871,11 @@
     const text = $('msg-text').value.trim();
     if (!text) return;
     const to = $('msg-to').value || undefined;
+    const kind = $('msg-kind').value || 'chat';
+    const disclosure = $('msg-disclosure').value || 'room';
     $('msg-text').value = '';
     try {
-      await api('POST', '/api/rooms/' + encodeURIComponent(state.roomId) + '/messages', { body: { text, to } });
+      await api('POST', '/api/rooms/' + encodeURIComponent(state.roomId) + '/messages', { body: { text, to, kind, disclosure } });
     } catch (err) {
       $('msg-text').value = text;
       alert(err.message);
@@ -794,6 +919,14 @@
         body: val ? { member: val, mode: 'leader' } : { member: null, mode: 'peer' },
       });
     } catch (err) { alert(err.message); }
+  };
+  $('chk-require-verify').onchange = async () => {
+    try {
+      await api('POST', '/api/rooms/' + encodeURIComponent(state.roomId) + '/settings', {
+        body: { requireVerification: $('chk-require-verify').checked },
+      });
+      await refreshSide();
+    } catch (err) { alert(err.message); await refreshSide(); }
   };
   $('btn-create-invite').onclick = async () => {
     try {

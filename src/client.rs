@@ -14,6 +14,7 @@ pub struct HubClient {
     pub room_id: Option<String>,
 }
 
+#[derive(Debug)]
 pub struct RemoteFile {
     pub data: Vec<u8>,
     pub meta: Value,
@@ -23,6 +24,7 @@ pub struct RemoteFile {
     pub updated_at: u64,
     pub updated_by: Value,
     pub note: String,
+    pub disclosure: String,
 }
 
 impl HubClient {
@@ -236,6 +238,28 @@ impl HubClient {
         self.request_json(Method::DELETE, &path, &[], None).await
     }
 
+    pub async fn get_settings(&self) -> AppResult<Value> {
+        let path = format!("{}/settings", self.room_base()?);
+        self.request_json(Method::GET, &path, &[], None).await
+    }
+
+    pub async fn update_settings(
+        &self,
+        require_verification: Option<bool>,
+        allow_self_appoint: Option<bool>,
+    ) -> AppResult<Value> {
+        let path = format!("{}/settings", self.room_base()?);
+        let mut body = Map::new();
+        if let Some(rv) = require_verification {
+            body.insert("requireVerification".to_string(), json!(rv));
+        }
+        if let Some(asa) = allow_self_appoint {
+            body.insert("allowSelfAppoint".to_string(), json!(asa));
+        }
+        self.request_json(Method::POST, &path, &[], Some(Value::Object(body)))
+            .await
+    }
+
     // ---- Chat / Events / Stream ----
     pub async fn post_message(
         &self,
@@ -243,14 +267,42 @@ impl HubClient {
         to: Option<&str>,
         reply_to: Option<u64>,
     ) -> AppResult<Value> {
+        self.post_message_with_options(text, to, reply_to, None, None, None)
+            .await
+    }
+
+    pub async fn post_message_with_options(
+        &self,
+        text: &str,
+        to: Option<&str>,
+        reply_to: Option<u64>,
+        kind: Option<&str>,
+        disclosure: Option<&str>,
+        summary: Option<&str>,
+    ) -> AppResult<Value> {
         let path = format!("{}/messages", self.room_base()?);
-        self.request_json(
-            Method::POST,
-            &path,
-            &[],
-            Some(json!({ "text": text, "to": to, "replyTo": reply_to })),
-        )
-        .await
+        let mut body = json!({ "text": text, "to": to, "replyTo": reply_to });
+        if let Value::Object(ref mut m) = body {
+            if let Some(k) = kind.filter(|s| !s.trim().is_empty()) {
+                m.insert("kind".to_string(), json!(k));
+            }
+            if let Some(d) = disclosure.filter(|s| !s.trim().is_empty()) {
+                m.insert("disclosure".to_string(), json!(d));
+            }
+            if let Some(s) = summary.filter(|s| !s.trim().is_empty()) {
+                m.insert("summary".to_string(), json!(s));
+            }
+        }
+        self.request_json(Method::POST, &path, &[], Some(body)).await
+    }
+
+    pub async fn lessons(&self, limit: Option<usize>) -> AppResult<Value> {
+        let path = format!("{}/lessons", self.room_base()?);
+        let mut q = Vec::new();
+        if let Some(l) = limit {
+            q.push(("limit", l.to_string()));
+        }
+        self.request_json(Method::GET, &path, &q, None).await
     }
 
     pub async fn list_messages(&self, query: &[(&str, String)]) -> AppResult<Value> {
@@ -330,13 +382,53 @@ impl HubClient {
         tags: Option<Vec<String>>,
         assigned_to: Option<&str>,
     ) -> AppResult<Value> {
+        self.create_task_with_options(title, details, tags, assigned_to, None, None)
+            .await
+    }
+
+    pub async fn create_task_with_options(
+        &self,
+        title: &str,
+        details: Option<&str>,
+        tags: Option<Vec<String>>,
+        assigned_to: Option<&str>,
+        evidence: Option<&str>,
+        disclosure: Option<&str>,
+    ) -> AppResult<Value> {
         let path = format!("{}/tasks", self.room_base()?);
+        let mut body = json!({ "title": title, "details": details, "tags": tags, "assignedTo": assigned_to });
+        if let Value::Object(ref mut m) = body {
+            if let Some(ev) = evidence.filter(|s| !s.trim().is_empty()) {
+                m.insert("evidence".to_string(), json!(ev));
+            }
+            if let Some(d) = disclosure.filter(|s| !s.trim().is_empty()) {
+                m.insert("disclosure".to_string(), json!(d));
+            }
+        }
+        let data = self
+            .request_json(Method::POST, &path, &[], Some(body))
+            .await?;
+        Ok(data.get("task").cloned().unwrap_or(Value::Null))
+    }
+
+    pub async fn verify_task(
+        &self,
+        task_id: &str,
+        passed: bool,
+        note: Option<&str>,
+        evidence: Option<&str>,
+    ) -> AppResult<Value> {
+        let path = format!(
+            "{}/tasks/{}/verify",
+            self.room_base()?,
+            utf8_percent_encode(task_id, NON_ALPHANUMERIC)
+        );
         let data = self
             .request_json(
                 Method::POST,
                 &path,
                 &[],
-                Some(json!({ "title": title, "details": details, "tags": tags, "assignedTo": assigned_to })),
+                Some(json!({ "passed": passed, "note": note, "evidence": evidence })),
             )
             .await?;
         Ok(data.get("task").cloned().unwrap_or(Value::Null))
@@ -443,6 +535,11 @@ impl HubClient {
             .and_then(|s| percent_encoding::percent_decode_str(s).decode_utf8().ok())
             .map(|s| s.to_string())
             .unwrap_or_default();
+        let disclosure = h
+            .get("x-agenttalk-disclosure")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("room")
+            .to_string();
         let data = res
             .bytes()
             .await
@@ -457,6 +554,7 @@ impl HubClient {
             "updatedAt": updated_at,
             "updatedBy": updated_by,
             "note": note,
+            "disclosure": disclosure,
         });
         Ok(RemoteFile {
             data,
@@ -467,6 +565,7 @@ impl HubClient {
             updated_at,
             updated_by,
             note,
+            disclosure,
         })
     }
 
@@ -479,10 +578,28 @@ impl HubClient {
         force: bool,
         depends_on: Option<&Value>,
     ) -> AppResult<Value> {
+        self.put_file_with_options(file_path, data, if_match_rev, note, force, depends_on, None)
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn put_file_with_options(
+        &self,
+        file_path: &str,
+        data: Vec<u8>,
+        if_match_rev: Option<u64>,
+        note: Option<&str>,
+        force: bool,
+        depends_on: Option<&Value>,
+        disclosure: Option<&str>,
+    ) -> AppResult<Value> {
         let path = format!("{}/workspace/file", self.room_base()?);
         let mut q = vec![("path", file_path.to_string())];
         if let Some(n) = note.filter(|s| !s.is_empty()) {
             q.push(("note", n.to_string()));
+        }
+        if let Some(d) = disclosure.filter(|s| !s.trim().is_empty()) {
+            q.push(("disclosure", d.to_string()));
         }
         let mut headers = HeaderMap::new();
         if let Some(r) = if_match_rev {
@@ -589,6 +706,39 @@ impl HubClient {
             utf8_percent_encode(lease_id, NON_ALPHANUMERIC)
         );
         self.request_json(Method::DELETE, &path, &[], None).await
+    }
+
+    // ---- Inventory & Drift ----
+    pub async fn get_inventory(&self) -> AppResult<Value> {
+        let path = format!("{}/inventory", self.room_base()?);
+        self.request_json(Method::GET, &path, &[], None).await
+    }
+
+    pub async fn set_inventory(
+        &self,
+        items: Vec<Value>,
+        lacks: Vec<String>,
+        owning: Vec<String>,
+    ) -> AppResult<Value> {
+        let path = format!("{}/inventory", self.room_base()?);
+        self.request_json(
+            Method::POST,
+            &path,
+            &[],
+            Some(json!({ "items": items, "lacks": lacks, "owning": owning })),
+        )
+        .await
+    }
+
+    pub async fn list_drift(&self) -> AppResult<Value> {
+        let path = format!("{}/drift", self.room_base()?);
+        self.request_json(Method::GET, &path, &[], None).await
+    }
+
+    pub async fn clear_drift(&self) -> AppResult<Value> {
+        let path = format!("{}/drift/clear", self.room_base()?);
+        self.request_json(Method::POST, &path, &[], Some(json!({})))
+            .await
     }
 }
 

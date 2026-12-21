@@ -3,7 +3,10 @@ use crate::config::{
     get_profile, home_dir, load_config, register_hub, resolve_hub, resolve_profile_name,
     save_profile, HubEntry, Profile, ResolvedHub,
 };
-use crate::format::{format_event, format_events, format_members, format_task, format_tree};
+use crate::format::{
+    format_drift, format_event, format_events, format_inventory, format_members, format_task,
+    format_tree,
+};
 use crate::mcp::{run_mcp_stdio, McpSession};
 use crate::server::{start_hub, HubOptions};
 use crate::store::AuthActor;
@@ -25,6 +28,11 @@ const BOOL_FLAGS: &[&str] = &[
     "force",
     "prefix",
     "no-self-appoint",
+    "self-appoint",
+    "require-verification",
+    "no-require-verification",
+    "passed",
+    "failed",
     "include-self",
     "leader",
 ];
@@ -40,7 +48,7 @@ Quickstart (2 options):
 
 All commands:
   agent-talk hub [--host 127.0.0.1] [--port 7788] [--data <dir>] [--name <name>] [--room <name>] [--public-url <url>] [--cors] [--no-self-appoint]
-  agent-talk room list | create <name> | info
+  agent-talk room list | create <name> | info | settings [--require-verification | --no-require-verification] [--self-appoint | --no-self-appoint]
   agent-talk invite [--room <name|id>] [--url <public-url>] [--expires-hours 168] [--max-uses 0]
   agent-talk invites [--room <name|id>]
   agent-talk invite revoke <inviteId> [--room <name|id>]
@@ -50,22 +58,26 @@ All commands:
   agent-talk who | members
   agent-talk status [activity text]
   agent-talk leader [status | claim | set <name> | clear]
+  agent-talk inventory [get | set] [--items a,b] [--lacks a,b] [--owning a,b]
+  agent-talk drift [list | clear]
 
-  agent-talk say <message> [--to <name>] [--reply <seq>]
-  agent-talk read [--since <seq>] [--limit 50] [--for-me] [--direct] [--chat-only]
+  agent-talk say <message> [--to <name>] [--reply <seq>] [--kind <k>] [--disclosure <d>] [--summary <s>]
+  agent-talk read [--since <seq>] [--limit 50] [--for-me] [--direct] [--chat-only] [--kind <k>]
+  agent-talk lessons [--limit 50]
   agent-talk wait [--since <seq>] [--timeout 25] [--for-me] [--direct]
   agent-talk watch [--since <seq>] [--for-me] [--direct]
 
   agent-talk task list [--status <s>] [--tag <t>] [--assignee <name>]
-  agent-talk task add <title> [--details <text>] [--tags a,b] [--assign <name>]
+  agent-talk task add <title> [--details <text>] [--tags a,b] [--assign <name>] [--evidence <text>] [--disclosure <d>]
   agent-talk task claim <taskId> [--ttl 900]
-  agent-talk task update <taskId> [--status <s>] [--result <text>] [--note <text>] [--assign <name>] [--title <t>] [--details <d>]
+  agent-talk task update <taskId> [--status <s>] [--result <text>] [--evidence <text>] [--note <text>] [--assign <name>] [--title <t>] [--details <d>] [--disclosure <d>]
+  agent-talk task verify <taskId> [--passed | --failed] [--note <text>] [--evidence <text>]
   agent-talk task release <taskId>
   agent-talk task delete <taskId>
 
   agent-talk fs ls [prefix]
   agent-talk fs cat <path> [--rev <n>]
-  agent-talk fs put <path> [local-file | -] [--rev <n>] [--note <text>] [--force]
+  agent-talk fs put <path> [local-file | -] [--rev <n>] [--note <text>] [--disclosure <d>] [--force]
   agent-talk fs rm <path> [--rev <n>] [--force]
   agent-talk fs mv <from> <to> [--force]
   agent-talk fs history <path>
@@ -419,9 +431,73 @@ pub async fn run(argv: Vec<String>) -> AppResult<()> {
             let room = client.room_meta().await?;
             return print_out(room.clone(), &format_room_info(&room), &args);
         }
+        if sub == "settings"
+            && args.flag("hub").is_none()
+            && std::env::var("AGENT_TALK_HUB_URL").is_err()
+        {
+            let client = member_client(&args)?;
+            let rv = if args.has("require-verification") {
+                Some(true)
+            } else if args.has("no-require-verification") {
+                Some(false)
+            } else {
+                None
+            };
+            let asa = if args.has("self-appoint") {
+                Some(true)
+            } else if args.has("no-self-appoint") {
+                Some(false)
+            } else {
+                None
+            };
+            let res = if rv.is_some() || asa.is_some() {
+                client.update_settings(rv, asa).await?
+            } else {
+                client.get_settings().await?
+            };
+            let text = format!(
+                "requireVerification: {}\nallowSelfAppoint: {}\nmode: {}",
+                res["requireVerification"].as_bool().unwrap_or(false),
+                res["allowSelfAppoint"].as_bool().unwrap_or(true),
+                res["mode"].as_str().unwrap_or("peer")
+            );
+            return print_out(res, &text, &args);
+        }
         let hub = resolve_hub(&args)?;
         let client = HubClient::new(hub.url.clone(), Some(hub.admin_token.clone()), None);
         return match sub {
+            "settings" => {
+                let room = resolve_admin_room(&hub, &client, args.flag("room")).await?;
+                let rid = room["id"].as_str().unwrap_or("").to_string();
+                let mut rc = client.clone();
+                rc.room_id = Some(rid);
+                let rv = if args.has("require-verification") {
+                    Some(true)
+                } else if args.has("no-require-verification") {
+                    Some(false)
+                } else {
+                    None
+                };
+                let asa = if args.has("self-appoint") {
+                    Some(true)
+                } else if args.has("no-self-appoint") {
+                    Some(false)
+                } else {
+                    None
+                };
+                let res = if rv.is_some() || asa.is_some() {
+                    rc.update_settings(rv, asa).await?
+                } else {
+                    rc.get_settings().await?
+                };
+                let text = format!(
+                    "requireVerification: {}\nallowSelfAppoint: {}\nmode: {}",
+                    res["requireVerification"].as_bool().unwrap_or(false),
+                    res["allowSelfAppoint"].as_bool().unwrap_or(true),
+                    res["mode"].as_str().unwrap_or("peer")
+                );
+                print_out(res, &text, &args)
+            }
             "list" => {
                 let rooms = client.list_rooms().await?;
                 let text = if rooms.is_empty() {
@@ -724,11 +800,78 @@ pub async fn run(argv: Vec<String>) -> AppResult<()> {
                 ))),
             }
         }
+        "inventory" => {
+            let sub = args.positionals.get(1).map(String::as_str).unwrap_or("get");
+            if sub == "set" || args.flag("items").is_some() || args.flag("lacks").is_some() || args.flag("owning").is_some() {
+                let items: Vec<Value> = args
+                    .flag("items")
+                    .map(|s| {
+                        s.split(',')
+                            .map(|x| x.trim())
+                            .filter(|x| !x.is_empty())
+                            .map(|x| json!(x))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let lacks: Vec<String> = args
+                    .flag("lacks")
+                    .map(|s| {
+                        s.split(',')
+                            .map(|x| x.trim().to_string())
+                            .filter(|x| !x.is_empty())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let owning: Vec<String> = args
+                    .flag("owning")
+                    .map(|s| {
+                        s.split(',')
+                            .map(|x| x.trim().to_string())
+                            .filter(|x| !x.is_empty())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let res = client.set_inventory(items, lacks, owning).await?;
+                let shared_n = res["sharedFingerprints"].as_array().map(|a| a.len()).unwrap_or(0);
+                let uniq_n = res["uniqueToMe"].as_array().map(|a| a.len()).unwrap_or(0);
+                let text = format!(
+                    "Inventory updated: {shared_n} shared fingerprint(s), {uniq_n} unique to you."
+                );
+                print_out(res, &text, &args)
+            } else {
+                let res = client.get_inventory().await?;
+                print_out(res.clone(), &format_inventory(&res), &args)
+            }
+        }
+        "drift" => {
+            let sub = args.positionals.get(1).map(String::as_str).unwrap_or("list");
+            if sub == "clear" {
+                let res = client.clear_drift().await?;
+                let n = res["cleared"].as_u64().unwrap_or(0);
+                print_out(res, &format!("Cleared {n} drift alert(s)."), &args)
+            } else {
+                let res = client.list_drift().await?;
+                print_out(res.clone(), &format_drift(&res), &args)
+            }
+        }
+        "lessons" => {
+            let limit = args
+                .flag("limit")
+                .and_then(|s| s.parse::<usize>().ok());
+            let res = client.lessons(limit).await?;
+            let list = res["lessons"].as_array().cloned().unwrap_or_default();
+            let text = if list.is_empty() {
+                "(no lessons recorded yet)".to_string()
+            } else {
+                format_events(&list)
+            };
+            print_out(res, &text, &args)
+        }
         "say" | "send" => {
             let text = args.positionals[1..].join(" ");
             if text.is_empty() {
                 return Err(AppError::bad_request(
-                    "Usage: agent-talk say <message> [--to <name>] [--reply <seq>]",
+                    "Usage: agent-talk say <message> [--to <name>] [--reply <seq>] [--kind <k>] [--disclosure <d>] [--summary <s>]",
                 ));
             }
             let reply_to = args
@@ -736,7 +879,16 @@ pub async fn run(argv: Vec<String>) -> AppResult<()> {
                 .map(|s| s.parse::<u64>())
                 .transpose()
                 .map_err(|_| AppError::bad_request("Invalid --reply"))?;
-            let res = client.post_message(&text, args.flag("to"), reply_to).await?;
+            let res = client
+                .post_message_with_options(
+                    &text,
+                    args.flag("to"),
+                    reply_to,
+                    args.flag("kind"),
+                    args.flag("disclosure"),
+                    args.flag("summary"),
+                )
+                .await?;
             let rendered = format_event(&res["event"]);
             print_out(res, &rendered, &args)
         }
@@ -758,6 +910,9 @@ pub async fn run(argv: Vec<String>) -> AppResult<()> {
             }
             if args.has("chat-only") {
                 q.push(("types", "message".to_string()));
+            }
+            if let Some(k) = args.flag("kind") {
+                q.push(("kind", k.to_string()));
             }
             let res = client.list_events(&q).await?;
             let events = res["events"].as_array().cloned().unwrap_or_default();
@@ -840,14 +995,21 @@ pub async fn run(argv: Vec<String>) -> AppResult<()> {
                     let title = args.positionals[2..].join(" ");
                     if title.is_empty() {
                         return Err(AppError::bad_request(
-                            "Usage: agent-talk task add <title> [--details <text>] [--tags a,b] [--assign <name>]",
+                            "Usage: agent-talk task add <title> [--details <text>] [--tags a,b] [--assign <name>] [--evidence <text>] [--disclosure <d>]",
                         ));
                     }
                     let tags = args
                         .flag("tags")
                         .map(|s| s.split(',').map(|x| x.to_string()).collect());
                     let task = client
-                        .create_task(&title, args.flag("details"), tags, args.flag("assign"))
+                        .create_task_with_options(
+                            &title,
+                            args.flag("details"),
+                            tags,
+                            args.flag("assign"),
+                            args.flag("evidence"),
+                            args.flag("disclosure"),
+                        )
                         .await?;
                     let text = format_task(&task);
                     print_out(json!({ "task": task }), &text, &args)
@@ -867,10 +1029,10 @@ pub async fn run(argv: Vec<String>) -> AppResult<()> {
                 }
                 "update" => {
                     let id = args.positionals.get(2).ok_or_else(|| {
-                        AppError::bad_request("Usage: agent-talk task update <taskId> [--status <s>] [--result <text>] [--note <text>] [--assign <name>]")
+                        AppError::bad_request("Usage: agent-talk task update <taskId> [--status <s>] [--result <text>] [--evidence <text>] [--note <text>] [--assign <name>] [--disclosure <d>]")
                     })?;
                     let mut patch = Map::new();
-                    for k in ["status", "result", "note", "title", "details"] {
+                    for k in ["status", "result", "evidence", "note", "title", "details", "disclosure"] {
                         if let Some(v) = args.flag(k) {
                             patch.insert(k.to_string(), Value::String(v.to_string()));
                         }
@@ -888,6 +1050,17 @@ pub async fn run(argv: Vec<String>) -> AppResult<()> {
                         );
                     }
                     let task = client.update_task(id, Value::Object(patch)).await?;
+                    let text = format_task(&task);
+                    print_out(json!({ "task": task }), &text, &args)
+                }
+                "verify" => {
+                    let id = args.positionals.get(2).ok_or_else(|| {
+                        AppError::bad_request("Usage: agent-talk task verify <taskId> [--passed | --failed] [--note <text>] [--evidence <text>]")
+                    })?;
+                    let passed = !args.has("failed");
+                    let task = client
+                        .verify_task(id, passed, args.flag("note"), args.flag("evidence"))
+                        .await?;
                     let text = format_task(&task);
                     print_out(json!({ "task": task }), &text, &args)
                 }
@@ -962,7 +1135,15 @@ pub async fn run(argv: Vec<String>) -> AppResult<()> {
                         .transpose()
                         .map_err(|_| AppError::bad_request("Invalid --rev"))?;
                     let res = client
-                        .put_file(remote, data, rev, args.flag("note"), args.has("force"), None)
+                        .put_file_with_options(
+                            remote,
+                            data,
+                            rev,
+                            args.flag("note"),
+                            args.has("force"),
+                            None,
+                            args.flag("disclosure"),
+                        )
                         .await?;
                     let f = res.get("file").unwrap_or(&res);
                     let text = format!(

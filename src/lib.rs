@@ -3,6 +3,7 @@ pub mod client;
 pub mod config;
 pub mod format;
 pub mod mcp;
+pub mod redis_backend;
 pub mod server;
 pub mod store;
 pub mod util;

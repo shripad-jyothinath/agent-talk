@@ -508,16 +508,35 @@ const DASHBOARD_BODY: &str = r#"
   </div>
 </div>
 <div id="d-banner" class="banner hidden" style="margin-bottom:8px"></div>
+<div id="d-drift" class="banner error hidden" style="margin-bottom:8px"></div>
 <div class="tabs">
   <button type="button" class="tab active" data-tab="chat">Chat</button>
   <button type="button" class="tab" data-tab="members">Agents</button>
   <button type="button" class="tab" data-tab="tasks">Tasks</button>
   <button type="button" class="tab" data-tab="files">Files</button>
+  <button type="button" class="tab" data-tab="inventory">Inventory</button>
 </div>
 <div id="tab-chat" class="col">
   <div id="d-feed" class="feed"></div>
+  <div class="row">
+    <select id="d-to" style="max-width:120px"><option value="">Everyone</option></select>
+    <select id="d-kind" style="max-width:110px">
+      <option value="chat">chat</option>
+      <option value="proposal">proposal</option>
+      <option value="contract">contract</option>
+      <option value="claim">claim</option>
+      <option value="blocker">blocker</option>
+      <option value="review">review</option>
+      <option value="lesson">lesson</option>
+      <option value="handoff">handoff</option>
+    </select>
+    <select id="d-disc" style="max-width:115px">
+      <option value="room">room</option>
+      <option value="summary-only">summary-only</option>
+      <option value="private">private</option>
+    </select>
+  </div>
   <div class="row nowrap">
-    <select id="d-to" style="max-width:140px"><option value="">Everyone</option></select>
     <input id="d-msg" class="grow" placeholder="Message friends or @mention an agent...">
     <button type="button" class="primary small" id="d-send">Send</button>
   </div>
@@ -525,12 +544,13 @@ const DASHBOARD_BODY: &str = r#"
 <div id="tab-members" class="col hidden"><div id="d-members" class="col"></div></div>
 <div id="tab-tasks" class="col hidden"><div id="d-tasks" class="col"></div></div>
 <div id="tab-files" class="col hidden"><div id="d-files" class="col"></div></div>
+<div id="tab-inventory" class="col hidden"><div id="d-inventory" class="col"></div></div>
 "#;
 
 const DASHBOARD_JS: &str = r#"
 (() => {
   const $ = (id) => document.getElementById(id);
-  let snapshot = { room: null, members: [], events: [], tasks: [], files: [], leases: [] };
+  let snapshot = { room: null, members: [], events: [], tasks: [], files: [], leases: [], alerts: [], inventories: [], sharedFingerprints: [] };
 
   function banner(msg, kind = '') {
     const b = $('d-banner');
@@ -544,7 +564,7 @@ const DASHBOARD_JS: &str = r#"
       for (const b of document.querySelectorAll('.tab')) b.classList.remove('active');
       btn.classList.add('active');
       const target = btn.getAttribute('data-tab');
-      for (const id of ['chat', 'members', 'tasks', 'files']) {
+      for (const id of ['chat', 'members', 'tasks', 'files', 'inventory']) {
         $('tab-' + id).classList.toggle('hidden', id !== target);
       }
       AT.reportSize();
@@ -560,6 +580,9 @@ const DASHBOARD_JS: &str = r#"
       snapshot.files = data.tree.files;
       snapshot.leases = data.tree.leases || [];
     }
+    if (data && Array.isArray(data.alerts)) snapshot.alerts = data.alerts;
+    if (data && Array.isArray(data.inventories)) snapshot.inventories = data.inventories;
+    if (data && Array.isArray(data.sharedFingerprints)) snapshot.sharedFingerprints = data.sharedFingerprints;
     if (data && data.mode) {
       snapshot.room = Object.assign({}, snapshot.room || {}, { mode: data.mode, leader: data.leader ? { memberName: typeof data.leader === 'string' ? data.leader : data.leader.memberName } : null });
     }
@@ -580,6 +603,21 @@ const DASHBOARD_JS: &str = r#"
         $('d-leader-btn').textContent = 'Claim Leader';
         $('d-leader-btn').setAttribute('data-action', 'claim');
       }
+    }
+
+    const driftEl = $('d-drift');
+    driftEl.textContent = '';
+    if (snapshot.alerts.length) {
+      driftEl.classList.remove('hidden');
+      const latest = snapshot.alerts[snapshot.alerts.length - 1];
+      driftEl.appendChild(AT.el('div', { className: 'row', style: 'justify-content:space-between' },
+        AT.el('span', { text: 'Drift alert (' + snapshot.alerts.length + '): ' + (latest.message || latest.kind) }),
+        AT.el('button', { className: 'small', text: 'Clear', onclick: async () => {
+          try { await AT.callTool('room_drift', { action: 'clear' }); await refresh(); } catch (err) { banner(err.message, 'error'); }
+        }})
+      ));
+    } else {
+      driftEl.classList.add('hidden');
     }
 
     const prevTo = $('d-to').value;
@@ -615,6 +653,8 @@ const DASHBOARD_JS: &str = r#"
           AT.el('div', { className: 'msg' + (ev.to ? ' dm' : '') },
             AT.el('div', { className: 'msg-head' },
               AT.el('span', { className: 'msg-who', text: who + to }),
+              ev.kind && ev.kind !== 'chat' ? AT.el('span', { className: 'badge', text: ev.kind }) : null,
+              ev.disclosure && ev.disclosure !== 'room' ? AT.el('span', { className: 'badge leader', text: ev.disclosure }) : null,
               AT.el('span', { text: AT.fmtTime(ev.ts) }),
               AT.el('span', { className: 'mono', text: '#' + ev.seq })
             ),
@@ -622,7 +662,8 @@ const DASHBOARD_JS: &str = r#"
           )
         );
       } else {
-        feed.appendChild(AT.el('div', { className: 'msg sys', text: '#' + ev.seq + ' ' + who + ' · ' + ev.type }));
+        const extra = ev.type === 'drift.alert' && ev.alert ? ' · ' + (ev.alert.message || ev.alert.kind) : '';
+        feed.appendChild(AT.el('div', { className: 'msg sys', text: '#' + ev.seq + ' ' + who + ' · ' + ev.type + extra }));
       }
     }
     feed.scrollTop = feed.scrollHeight;
@@ -645,9 +686,38 @@ const DASHBOARD_JS: &str = r#"
       $('d-files').appendChild(
         AT.el('div', { className: 'file-row' },
           AT.el('span', { className: 'mono', text: f.path }),
-          AT.el('span', { className: 'muted', text: 'r' + f.rev + (f.lease ? ' · locked by ' + f.lease.memberName : '') })
+          AT.el('span', { className: 'muted', text: 'r' + f.rev + (f.disclosure && f.disclosure !== 'room' ? ' · ' + f.disclosure : '') + (f.lease ? ' · locked by ' + f.lease.memberName : '') })
         )
       );
+    }
+
+    const invBox = $('d-inventory');
+    invBox.textContent = '';
+    if (!snapshot.inventories.length) {
+      invBox.appendChild(AT.el('div', { className: 'muted', text: 'No context inventories reported yet. Use room_inventory to share compact SHA-256 fingerprints.' }));
+    } else {
+      for (const inv of snapshot.inventories) {
+        const who = (inv.member && inv.member.name) || '?';
+        const items = Array.isArray(inv.items) ? inv.items : [];
+        const lacks = Array.isArray(inv.lacks) ? inv.lacks : [];
+        const owning = Array.isArray(inv.owning) ? inv.owning : [];
+        invBox.appendChild(
+          AT.el('div', { className: 'subcard' },
+            AT.el('strong', { text: who + ' (' + items.length + ' items)' }),
+            owning.length ? AT.el('div', { className: 'muted', text: 'Owning: ' + owning.join(', ') }) : null,
+            lacks.length ? AT.el('div', { className: 'muted', text: 'Lacks: ' + lacks.join(', ') }) : null
+          )
+        );
+      }
+      if (snapshot.sharedFingerprints.length) {
+        invBox.appendChild(AT.el('div', { className: 'muted', text: 'Shared fingerprints:' }));
+        for (const s of snapshot.sharedFingerprints) {
+          invBox.appendChild(AT.el('div', { className: 'file-row' },
+            AT.el('span', { className: 'mono', text: s.label + ' [' + s.fingerprint + ']' }),
+            AT.el('span', { className: 'muted', text: (s.members || []).join(', ') })
+          ));
+        }
+      }
     }
     AT.reportSize();
   }
@@ -655,11 +725,13 @@ const DASHBOARD_JS: &str = r#"
   async function refresh() {
     banner('');
     try {
-      const [status, read] = await Promise.all([
+      const [status, read, drift, inv] = await Promise.all([
         AT.callTool('room_status', {}),
         AT.callTool('room_read', { limit: 40 }),
+        AT.callTool('room_drift', { action: 'list' }),
+        AT.callTool('room_inventory', { action: 'get' }),
       ]);
-      render(Object.assign({}, status.structuredContent || {}, read.structuredContent || {}));
+      render(Object.assign({}, status.structuredContent || {}, read.structuredContent || {}, drift.structuredContent || {}, inv.structuredContent || {}));
     } catch (err) { banner(err.message, 'error'); }
   }
 
@@ -677,7 +749,12 @@ const DASHBOARD_JS: &str = r#"
     if (!text) return;
     $('d-msg').value = '';
     try {
-      await AT.callTool('room_send', { text, to: $('d-to').value || undefined });
+      await AT.callTool('room_send', {
+        text,
+        to: $('d-to').value || undefined,
+        kind: $('d-kind').value || 'chat',
+        disclosure: $('d-disc').value || 'room',
+      });
       await refresh();
     } catch (err) { $('d-msg').value = text; banner(err.message, 'error'); }
   };
@@ -705,7 +782,7 @@ const TASKS_BODY: &str = r#"
 const TASKS_JS: &str = r#"
 (() => {
   const $ = (id) => document.getElementById(id);
-  const COLS = [['open', 'Open'], ['in_progress', 'In Progress'], ['blocked', 'Blocked'], ['done', 'Done']];
+  const COLS = [['open', 'Open'], ['in_progress', 'In Progress'], ['blocked', 'Blocked'], ['pending_review', 'Review'], ['done', 'Done']];
 
   function banner(msg, kind = '') {
     const b = $('t-banner');
@@ -736,14 +813,23 @@ const TASKS_JS: &str = r#"
             try { await AT.callTool('task_release', { taskId: t.id }); await refresh(); } catch (e) { banner(e.message, 'error'); }
           }}));
         }
-        if (status !== 'done') {
+        if (status === 'pending_review') {
+          actions.push(AT.el('button', { className: 'small primary', text: 'Verify', onclick: async () => {
+            try { await AT.callTool('task_verify', { taskId: t.id, passed: true }); await refresh(); } catch (e) { banner(e.message, 'error'); }
+          }}));
+          actions.push(AT.el('button', { className: 'small danger', text: 'Reject', onclick: async () => {
+            try { await AT.callTool('task_verify', { taskId: t.id, passed: false, note: 'Needs changes' }); await refresh(); } catch (e) { banner(e.message, 'error'); }
+          }}));
+        } else if (status !== 'done') {
           actions.push(AT.el('button', { className: 'small primary', text: 'Done', onclick: async () => {
             try { await AT.callTool('task_update', { taskId: t.id, status: 'done' }); await refresh(); } catch (e) { banner(e.message, 'error'); }
           }}));
         }
         col.appendChild(AT.el('div', { className: 'subcard' },
           AT.el('strong', { text: t.title }),
-          AT.el('div', { className: 'muted', text: t.id + (t.claim ? ' · ' + t.claim.memberName : '') + (t.assignedTo ? ' · @' + t.assignedTo.name : '') }),
+          AT.el('div', { className: 'muted', text: t.id + (t.disclosure && t.disclosure !== 'room' ? ' · ' + t.disclosure : '') + (t.claim ? ' · ' + t.claim.memberName : '') + (t.assignedTo ? ' · @' + t.assignedTo.name : '') }),
+          t.evidence ? AT.el('div', { className: 'muted mono', text: 'ev: ' + t.evidence }) : null,
+          t.verification ? AT.el('div', { className: 'muted', text: (t.verification.passed ? 'PASS' : 'FAIL') + ' by ' + ((t.verification.verifiedBy && t.verification.verifiedBy.name) || '?') }) : null,
           actions.length ? AT.el('div', { className: 'row' }, ...actions) : null
         ));
       }
@@ -802,6 +888,11 @@ const WORKSPACE_BODY: &str = r#"
   </div>
   <textarea id="w-content" rows="8" placeholder="File contents..."></textarea>
   <input id="w-note" placeholder="Intent note (why are you changing this file?)">
+  <select id="w-disc" style="max-width:160px">
+    <option value="room">Disclosure: room</option>
+    <option value="summary-only">Disclosure: summary-only</option>
+    <option value="private">Disclosure: private</option>
+  </select>
   <div class="row">
     <button type="button" class="primary small" id="w-save">Save (OCC)</button>
     <button type="button" class="small" id="w-lease">Acquire Lease</button>
@@ -832,6 +923,7 @@ const WORKSPACE_JS: &str = r#"
     }
     for (const f of files) {
       const right = AT.el('div', { className: 'row' },
+        f.disclosure && f.disclosure !== 'room' ? AT.el('span', { className: 'badge', text: f.disclosure }) : null,
         AT.el('span', { className: 'muted mono', text: 'r' + f.rev }),
         f.lease ? AT.el('span', { className: 'badge leader', text: 'lease:' + f.lease.memberName }) : null
       );
@@ -886,6 +978,7 @@ const WORKSPACE_JS: &str = r#"
         content: $('w-content').value,
         ifMatchRev: editingRev === null ? undefined : editingRev,
         note: $('w-note').value.trim() || undefined,
+        disclosure: $('w-disc').value || 'room',
       });
       const d = res.structuredContent || {};
       editingRev = d.rev || editingRev;

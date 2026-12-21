@@ -9,6 +9,15 @@ license = "MIT"
 name = "agent-talk"
 path = "src/main.rs"
 
+[[bin]]
+name = "axum"
+path = "api/axum.rs"
+required-features = ["vercel"]
+
+[features]
+default = []
+vercel = ["dep:vercel_runtime", "dep:tower"]
+
 [dependencies]
 axum = "0.8"
 base64 = "0.22"
@@ -22,3 +31,5 @@ serde_json = "1"
 sha2 = "0.10"
 subtle = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-std", "io-util", "signal", "sync", "time", "fs"] }
+tower = { version = "0.5", optional = true }
+vercel_runtime = { version = "2.4", features = ["axum"], optional = true }

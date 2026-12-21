@@ -1,9 +1,12 @@
+use crate::redis_backend::RedisBackend;
 use crate::util::{
     ct_eq_hex, decode_invite, encode_invite, format_iso_utc, is_binary_buffer, normalize_rel_path,
     now_ms, random_code, random_id, random_token, set_mode_600, sha256_hex, validate_name,
     validate_room_name, write_bytes_atomic, write_json_atomic, create_dir_private, AppError,
     AppResult, ONLINE_MS, VERSION,
 };
+use base64::engine::general_purpose::STANDARD as BASE64_STD;
+use base64::Engine;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -22,6 +25,9 @@ const MAX_SEARCH_MATCHES: usize = 100;
 const MAX_SEARCH_LINE_CHARS: usize = 300;
 const LAST_SEEN_PERSIST_MS: u64 = 5_000;
 const BROADCAST_CAP: usize = 512;
+const DRIFT_CONFLICT_WINDOW_MS: u64 = 10 * 60_000;
+const DRIFT_COOLDOWN_MS: u64 = 5 * 60_000;
+const DRIFT_MAX_ALERTS: usize = 50;
 
 fn is_valid_room_id(id: &str) -> bool {
     id.len() == 15
@@ -34,7 +40,63 @@ fn is_valid_sha256(s: &str) -> bool {
 }
 
 fn is_valid_status(s: &str) -> bool {
-    matches!(s, "open" | "in_progress" | "blocked" | "done")
+    matches!(
+        s,
+        "open" | "in_progress" | "blocked" | "pending_review" | "done"
+    )
+}
+
+fn normalize_message_kind(input: Option<&str>) -> AppResult<String> {
+    let raw = input.unwrap_or("chat").trim().to_ascii_lowercase();
+    let k = if raw.is_empty() { "chat" } else { raw.as_str() };
+    if matches!(
+        k,
+        "chat" | "proposal" | "contract" | "claim" | "blocker" | "review" | "lesson" | "handoff"
+    ) {
+        Ok(k.to_string())
+    } else {
+        Err(AppError::bad_request(format!(
+            "Invalid message kind \"{k}\". Use: chat, proposal, contract, claim, blocker, review, lesson, handoff"
+        )))
+    }
+}
+
+fn normalize_disclosure(input: Option<&str>) -> AppResult<String> {
+    let raw = input.unwrap_or("room").trim().to_ascii_lowercase();
+    let d = if raw.is_empty() { "room" } else { raw.as_str() };
+    if matches!(d, "room" | "summary-only" | "private") {
+        Ok(d.to_string())
+    } else {
+        Err(AppError::bad_request(format!(
+            "Invalid disclosure \"{d}\". Use: room, summary-only, private"
+        )))
+    }
+}
+
+fn default_disclosure() -> String {
+    "room".to_string()
+}
+
+fn fingerprint8(text: &str) -> String {
+    let norm = text.trim().to_lowercase();
+    sha256_hex(norm.as_bytes())[..16].to_string()
+}
+
+fn title_tokens(s: &str) -> HashSet<String> {
+    s.to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| w.len() >= 2 && !matches!(*w, "the" | "and" | "for" | "with" | "to" | "of" | "in" | "on" | "is"))
+        .map(String::from)
+        .collect()
+}
+
+fn jaccard(a: &HashSet<String>, b: &HashSet<String>) -> f64 {
+    if a.is_empty() || b.is_empty() {
+        return 0.0;
+    }
+    let inter = a.intersection(b).count() as f64;
+    let union = a.union(b).count() as f64;
+    if union == 0.0 { 0.0 } else { inter / union }
 }
 
 fn clamp_ttl(input: Option<u64>, fallback: u64, max: u64) -> AppResult<u64> {
@@ -232,6 +294,18 @@ struct TaskNote {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct TaskVerification {
+    verified_by: ActorRef,
+    ts: u64,
+    passed: bool,
+    #[serde(default)]
+    note: String,
+    #[serde(default)]
+    evidence: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct Task {
     id: String,
     title: String,
@@ -248,6 +322,14 @@ struct Task {
     #[serde(default)]
     notes: Vec<TaskNote>,
     result: Option<String>,
+    #[serde(default)]
+    evidence: Option<String>,
+    #[serde(default)]
+    submitted_by: Option<ActorRef>,
+    #[serde(default)]
+    verification: Option<TaskVerification>,
+    #[serde(default = "default_disclosure")]
+    disclosure: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -262,6 +344,42 @@ struct FileEntry {
     note: String,
     #[serde(default)]
     deleted: bool,
+    #[serde(default = "default_disclosure")]
+    disclosure: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InventoryItem {
+    pub label: String,
+    pub fingerprint: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MemberInventory {
+    member: ActorRef,
+    updated_at: u64,
+    #[serde(default)]
+    items: Vec<InventoryItem>,
+    #[serde(default)]
+    lacks: Vec<String>,
+    #[serde(default)]
+    owning: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DriftAlert {
+    id: String,
+    kind: String, // "file_conflict_loop" | "duplicate_task" | "message_loop"
+    key: String,
+    message: String,
+    ts: u64,
+    #[serde(default)]
+    actors: Vec<String>,
+    #[serde(default)]
+    details: Value,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -290,6 +408,8 @@ struct RoomState {
     #[serde(default = "default_true")]
     allow_self_appoint: bool,
     #[serde(default)]
+    require_verification: bool,
+    #[serde(default)]
     members: BTreeMap<String, Member>,
     #[serde(default)]
     invites: BTreeMap<String, Invite>,
@@ -301,6 +421,10 @@ struct RoomState {
     history: BTreeMap<String, Vec<FileEntry>>,
     #[serde(default)]
     leases: BTreeMap<String, Lease>,
+    #[serde(default)]
+    inventories: BTreeMap<String, MemberInventory>,
+    #[serde(default)]
+    drift_alerts: Vec<DriftAlert>,
 }
 
 fn default_true() -> bool {
@@ -312,11 +436,13 @@ pub struct EventQuery {
     pub since: u64,
     pub limit: usize,
     pub types: Option<Vec<String>>,
+    pub kind: Option<String>,
     pub for_member: Option<String>,
     pub direct: bool,
     pub include_self: bool,
     pub from: Option<String>,
     pub to: Option<String>,
+    pub viewer: Option<AuthActor>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -326,8 +452,10 @@ pub struct TaskPatch {
     pub tags: Option<Vec<String>>,
     pub status: Option<String>,
     pub result: Option<Option<String>>,
+    pub evidence: Option<Option<String>>,
     pub note: Option<String>,
     pub assigned_to: Option<Option<String>>,
+    pub disclosure: Option<String>,
 }
 
 pub struct FileBlob {
@@ -339,6 +467,7 @@ pub struct FileBlob {
     pub updated_at: u64,
     pub updated_by: ActorRef,
     pub note: String,
+    pub disclosure: String,
 }
 
 struct StoreInner {
@@ -353,6 +482,15 @@ struct StoreInner {
     token_index: HashMap<String, (String, String)>,
     stream_counts: HashMap<String, usize>,
     last_seen_written: HashMap<String, u64>,
+    // Drift tracking (transient rolling windows)
+    conflict_history: HashMap<String, Vec<(u64, String)>>,
+    // Dirty tracking for Upstash Redis REST sync
+    redis_version: u64,
+    dirty_hub: bool,
+    dirty_rooms: HashSet<String>,
+    pending_events: Vec<(String, Value)>,
+    pending_blobs: Vec<(String, String, Vec<u8>)>,
+    use_disk: bool,
 }
 
 #[derive(Clone)]
@@ -495,12 +633,366 @@ impl HubStore {
             token_index,
             stream_counts: HashMap::new(),
             last_seen_written,
+            conflict_history: HashMap::new(),
+            redis_version: 0,
+            dirty_hub: false,
+            dirty_rooms: HashSet::new(),
+            pending_events: Vec::new(),
+            pending_blobs: Vec::new(),
+            use_disk: true,
         };
 
         Ok(Self {
             inner: Arc::new(Mutex::new(inner)),
             created_admin_token,
         })
+    }
+
+    pub async fn open_with_redis(
+        data_dir: impl AsRef<Path>,
+        hub_name: &str,
+        provided_admin_token: Option<String>,
+        max_file_bytes: usize,
+        redis: Arc<RedisBackend>,
+    ) -> AppResult<Self> {
+        let data_dir_path = data_dir.as_ref().to_path_buf();
+        let _ = create_dir_private(&data_dir_path);
+        let data_dir = fs::canonicalize(&data_dir_path).unwrap_or(data_dir_path);
+        let rooms_dir = data_dir.join("rooms");
+        let hub_file = data_dir.join("hub.json");
+        let _ = create_dir_private(&rooms_dir);
+
+        let existing_hub: Option<HubFile> = match redis.get_string("hub").await? {
+            Some(raw) => Some(serde_json::from_str(&raw)?),
+            None => None,
+        };
+
+        let (mut hub, created_admin_token, dirty_hub) = match existing_hub {
+            Some(mut h) => {
+                let mut dirty = false;
+                let created = if let Some(tok) = provided_admin_token {
+                    let expected = sha256_hex(tok.as_bytes());
+                    if !ct_eq_hex(&h.admin_token_hash, &expected) {
+                        h.admin_token_hash = expected;
+                        dirty = true;
+                    }
+                    Some(tok)
+                } else {
+                    None
+                };
+                (h, created, dirty)
+            }
+            None => {
+                let tok = provided_admin_token.unwrap_or_else(random_token);
+                let h = HubFile {
+                    version: VERSION.to_string(),
+                    name: if hub_name.trim().is_empty() {
+                        "agent-talk".to_string()
+                    } else {
+                        hub_name.trim().to_string()
+                    },
+                    created_at: now_ms(),
+                    admin_token_hash: sha256_hex(tok.as_bytes()),
+                    room_ids: Vec::new(),
+                };
+                (h, Some(tok), true)
+            }
+        };
+
+        // Ensure hub record is valid even if room_ids has duplicates.
+        let mut seen_rids = HashSet::new();
+        hub.room_ids.retain(|id| seen_rids.insert(id.clone()));
+
+        let inner = StoreInner {
+            data_dir,
+            rooms_dir,
+            hub_file,
+            max_file_bytes,
+            hub,
+            rooms: HashMap::new(),
+            events: HashMap::new(),
+            channels: HashMap::new(),
+            token_index: HashMap::new(),
+            stream_counts: HashMap::new(),
+            last_seen_written: HashMap::new(),
+            conflict_history: HashMap::new(),
+            redis_version: 0,
+            dirty_hub,
+            dirty_rooms: HashSet::new(),
+            pending_events: Vec::new(),
+            pending_blobs: Vec::new(),
+            use_disk: false,
+        };
+
+        let store = Self {
+            inner: Arc::new(Mutex::new(inner)),
+            created_admin_token,
+        };
+
+        if dirty_hub {
+            // Only flush immediately if Redis didn't already have a hub, or if admin token changed.
+            // If Redis already has rooms, load them first so we don't drop anything.
+            if redis.get_version().await? > 0 {
+                store.refresh_from_redis(&redis).await?;
+                if let Some(tok) = &store.created_admin_token {
+                    let mut g = store.inner.lock().unwrap();
+                    let expected = sha256_hex(tok.as_bytes());
+                    if !ct_eq_hex(&g.hub.admin_token_hash, &expected) {
+                        g.hub.admin_token_hash = expected;
+                        g.dirty_hub = true;
+                    }
+                }
+            }
+            store.flush_to_redis(&redis).await?;
+        } else {
+            store.refresh_from_redis(&redis).await?;
+        }
+        Ok(store)
+    }
+
+    pub async fn refresh_from_redis(&self, redis: &RedisBackend) -> AppResult<()> {
+        let remote_ver = redis.get_version().await?;
+        {
+            let g = self.inner.lock().unwrap();
+            if remote_ver > 0 && remote_ver == g.redis_version {
+                return Ok(());
+            }
+        }
+        let Some(hub_raw) = redis.get_string("hub").await? else {
+            return Ok(());
+        };
+        let hub: HubFile = serde_json::from_str(&hub_raw)?;
+
+        let mut cmds = Vec::with_capacity(hub.room_ids.len() * 2);
+        for rid in &hub.room_ids {
+            cmds.push(vec!["GET".to_string(), redis.key(&format!("room:{rid}"))]);
+            cmds.push(vec![
+                "LRANGE".to_string(),
+                redis.key(&format!("events:{rid}")),
+                "0".to_string(),
+                "-1".to_string(),
+            ]);
+        }
+        let results = redis.pipeline(&cmds).await?;
+
+        let mut rooms = HashMap::new();
+        let mut events = HashMap::new();
+        let mut token_index = HashMap::new();
+        let mut last_seen_written = HashMap::new();
+
+        for (idx, rid) in hub.room_ids.iter().enumerate() {
+            if !is_valid_room_id(rid) {
+                continue;
+            }
+            let room_val = results.get(idx * 2).and_then(|v| v.as_str());
+            let Some(room_raw) = room_val else {
+                continue;
+            };
+            let mut room: RoomState = serde_json::from_str(room_raw)?;
+            room.mode = if room.leader.is_some() {
+                "leader".to_string()
+            } else {
+                "peer".to_string()
+            };
+
+            let mut evs = Vec::new();
+            if let Some(arr) = results.get(idx * 2 + 1).and_then(|v| v.as_array()) {
+                for item in arr {
+                    if let Some(line) = item.as_str() {
+                        if let Ok(ev) = serde_json::from_str::<Value>(line) {
+                            if let Some(seq) = ev.get("seq").and_then(|v| v.as_u64()) {
+                                if seq > room.seq {
+                                    room.seq = seq;
+                                }
+                            }
+                            evs.push(ev);
+                        }
+                    }
+                }
+            }
+
+            for mem in room.members.values() {
+                token_index.insert(mem.token_hash.clone(), (room.id.clone(), mem.id.clone()));
+                last_seen_written.insert(format!("{}:{}", room.id, mem.id), mem.last_seen);
+            }
+            rooms.insert(room.id.clone(), room);
+            events.insert(rid.clone(), evs);
+        }
+
+        let mut g = self.inner.lock().unwrap();
+        g.hub = hub;
+        g.rooms = rooms;
+        g.events = events;
+        g.token_index = token_index;
+        g.last_seen_written = last_seen_written;
+        for rid in g.rooms.keys().cloned().collect::<Vec<_>>() {
+            g.channels
+                .entry(rid)
+                .or_insert_with(|| broadcast::channel(BROADCAST_CAP).0);
+        }
+        g.redis_version = remote_ver;
+        Ok(())
+    }
+
+    pub async fn flush_to_redis(&self, redis: &RedisBackend) -> AppResult<()> {
+        let (hub_json, dirty_rooms_ser, pending_events, pending_blobs, dirty_room_ids) = {
+            let mut g = self.inner.lock().unwrap();
+            let has_work = g.dirty_hub
+                || !g.dirty_rooms.is_empty()
+                || !g.pending_events.is_empty()
+                || !g.pending_blobs.is_empty();
+            if !has_work {
+                return Ok(());
+            }
+            let hub_json = if g.dirty_hub {
+                g.dirty_hub = false;
+                Some(serde_json::to_string(&g.hub)?)
+            } else {
+                None
+            };
+            let room_ids: Vec<String> = g.dirty_rooms.drain().collect();
+            let mut rooms_ser = Vec::with_capacity(room_ids.len());
+            for rid in &room_ids {
+                if let Some(room) = g.rooms.get(rid) {
+                    rooms_ser.push((rid.clone(), serde_json::to_string(room)?));
+                }
+            }
+            let evs = std::mem::take(&mut g.pending_events);
+            let blobs = std::mem::take(&mut g.pending_blobs);
+            (hub_json, rooms_ser, evs, blobs, room_ids)
+        };
+
+        let mut cmds: Vec<Vec<String>> = Vec::new();
+        let had_hub = hub_json.is_some();
+        if let Some(hj) = hub_json {
+            cmds.push(vec!["SET".to_string(), redis.key("hub"), hj]);
+        }
+        for (rid, rj) in &dirty_rooms_ser {
+            cmds.push(vec![
+                "SET".to_string(),
+                redis.key(&format!("room:{rid}")),
+                rj.clone(),
+            ]);
+        }
+        for (rid, ev) in &pending_events {
+            cmds.push(vec![
+                "RPUSH".to_string(),
+                redis.key(&format!("events:{rid}")),
+                serde_json::to_string(ev)?,
+            ]);
+        }
+        for (rid, sha, bytes) in &pending_blobs {
+            cmds.push(vec![
+                "SET".to_string(),
+                redis.key(&format!("blob:{rid}:{sha}")),
+                BASE64_STD.encode(bytes),
+            ]);
+        }
+        cmds.push(vec!["INCR".to_string(), redis.key("meta:ver")]);
+
+        match redis.pipeline(&cmds).await {
+            Ok(res) => {
+                if let Some(new_ver) = res.last().and_then(|v| v.as_u64()) {
+                    let mut g = self.inner.lock().unwrap();
+                    if new_ver > g.redis_version {
+                        g.redis_version = new_ver;
+                    }
+                }
+                Ok(())
+            }
+            Err(e) => {
+                let mut g = self.inner.lock().unwrap();
+                if had_hub {
+                    g.dirty_hub = true;
+                }
+                for rid in dirty_room_ids {
+                    g.dirty_rooms.insert(rid);
+                }
+                let mut restored_evs = pending_events;
+                restored_evs.append(&mut g.pending_events);
+                g.pending_events = restored_evs;
+                let mut restored_blobs = pending_blobs;
+                restored_blobs.append(&mut g.pending_blobs);
+                g.pending_blobs = restored_blobs;
+                Err(e)
+            }
+        }
+    }
+
+    pub fn file_sha256(&self, room_id: &str, file_path: &str, rev: Option<u64>, viewer: Option<&AuthActor>) -> Option<String> {
+        let norm = normalize_rel_path(file_path, false).ok()?;
+        let g = self.inner.lock().unwrap();
+        let room = g.rooms.get(room_id)?;
+        let entry = match rev {
+            Some(r) => room.history.get(&norm)?.iter().find(|e| e.rev == r && !e.deleted)?,
+            None => room.files.get(&norm)?,
+        };
+        if !can_see_raw_file(entry, viewer) {
+            return None;
+        }
+        entry.sha256.clone()
+    }
+
+    pub async fn ensure_blob(&self, room_id: &str, sha256: &str, redis: &RedisBackend) -> AppResult<()> {
+        let bp = {
+            let g = self.inner.lock().unwrap();
+            blob_path(&g, room_id, sha256)?
+        };
+        if bp.exists() {
+            return Ok(());
+        }
+        let Some(b64) = redis.get_string(&format!("blob:{room_id}:{sha256}")).await? else {
+            return Ok(());
+        };
+        let bytes = BASE64_STD
+            .decode(b64)
+            .map_err(|e| AppError::internal(format!("Corrupt blob in Redis: {e}")))?;
+        write_bytes_atomic(&bp, &bytes)?;
+        Ok(())
+    }
+
+    pub async fn ensure_visible_room_blobs(
+        &self,
+        room_id: &str,
+        viewer: &AuthActor,
+        redis: &RedisBackend,
+    ) -> AppResult<()> {
+        let missing: Vec<(String, PathBuf)> = {
+            let g = self.inner.lock().unwrap();
+            let Ok(room) = require_room(&g, room_id) else {
+                return Ok(());
+            };
+            let mut out = Vec::new();
+            for meta in room.files.values() {
+                if !can_see_raw_file(meta, Some(viewer)) {
+                    continue;
+                }
+                if let Some(sha) = &meta.sha256 {
+                    if let Ok(bp) = blob_path(&g, room_id, sha) {
+                        if !bp.exists() {
+                            out.push((sha.clone(), bp));
+                        }
+                    }
+                }
+            }
+            out
+        };
+        if missing.is_empty() {
+            return Ok(());
+        }
+        let cmds: Vec<Vec<String>> = missing
+            .iter()
+            .map(|(sha, _)| vec!["GET".to_string(), redis.key(&format!("blob:{room_id}:{sha}"))])
+            .collect();
+        let results = redis.pipeline(&cmds).await?;
+        for ((_, bp), val) in missing.into_iter().zip(results.into_iter()) {
+            if let Some(b64) = val.as_str() {
+                if let Ok(bytes) = BASE64_STD.decode(b64) {
+                    let _ = write_bytes_atomic(&bp, &bytes);
+                }
+            }
+        }
+        Ok(())
     }
 
     pub fn data_dir(&self) -> PathBuf {
@@ -517,7 +1009,12 @@ impl HubStore {
             "name": g.hub.name,
             "version": VERSION,
             "roomCount": g.rooms.len(),
-            "features": ["chat", "dm", "mentions", "tasks", "workspace", "leases", "leader-mode", "sse", "long-poll"]
+            "features": [
+                "chat", "dm", "mentions", "message-kinds", "lessons",
+                "tasks", "evidence-verification", "workspace", "leases",
+                "inventory", "drift-alerts", "disclosure", "leader-mode",
+                "sse", "long-poll"
+            ]
         })
     }
 
@@ -552,7 +1049,7 @@ impl HubStore {
         };
         if should_save {
             g.last_seen_written.insert(key, now);
-            let _ = save_room(&g, &room_id);
+            let _ = save_room(&mut g, &room_id);
         }
         Some(actor)
     }
@@ -606,25 +1103,89 @@ impl HubStore {
             mode: "peer".to_string(),
             leader: None,
             allow_self_appoint,
+            require_verification: false,
             members: BTreeMap::new(),
             invites: BTreeMap::new(),
             tasks: BTreeMap::new(),
             files: BTreeMap::new(),
             history: BTreeMap::new(),
             leases: BTreeMap::new(),
+            inventories: BTreeMap::new(),
+            drift_alerts: Vec::new(),
         };
-        create_dir_private(&g.rooms_dir.join(&id).join("blobs"))?;
+        if g.use_disk {
+            create_dir_private(&g.rooms_dir.join(&id).join("blobs"))?;
+        } else {
+            let _ = create_dir_private(&g.rooms_dir.join(&id).join("blobs"));
+        }
         let pub_room = public_room(&g, &room, now_ms());
         let (tx, _) = broadcast::channel(BROADCAST_CAP);
         g.rooms.insert(id.clone(), room);
         g.events.insert(id.clone(), Vec::new());
         g.channels.insert(id.clone(), tx);
-        save_room(&g, &id)?;
+        save_room(&mut g, &id)?;
         if !g.hub.room_ids.contains(&id) {
             g.hub.room_ids.push(id);
-            write_json_atomic(&g.hub_file, &g.hub)?;
+            write_hub(&mut g)?;
         }
         Ok(pub_room)
+    }
+
+    pub fn get_settings(&self, room_id: &str) -> AppResult<Value> {
+        let g = self.inner.lock().unwrap();
+        let room = require_room(&g, room_id)?;
+        Ok(settings_response(room))
+    }
+
+    pub fn update_settings(
+        &self,
+        room_id: &str,
+        actor: &AuthActor,
+        require_verification: Option<bool>,
+        allow_self_appoint: Option<bool>,
+    ) -> AppResult<Value> {
+        let mut g = self.inner.lock().unwrap();
+        let (changed_fields, resp) = {
+            let room = require_room_mut(&mut g, room_id)?;
+            let can_manage = actor.is_admin || is_leader(room, actor);
+            let mut changed = Map::new();
+            if let Some(rv) = require_verification {
+                if !can_manage {
+                    return Err(AppError::forbidden(
+                        "Only the room leader or hub owner can change requireVerification",
+                    ));
+                }
+                if room.require_verification != rv {
+                    room.require_verification = rv;
+                    changed.insert("requireVerification".to_string(), Value::Bool(rv));
+                }
+            }
+            if let Some(asa) = allow_self_appoint {
+                if !actor.is_admin {
+                    return Err(AppError::forbidden(
+                        "Only the hub owner can change allowSelfAppoint",
+                    ));
+                }
+                if room.allow_self_appoint != asa {
+                    room.allow_self_appoint = asa;
+                    changed.insert("allowSelfAppoint".to_string(), Value::Bool(asa));
+                }
+            }
+            (changed, settings_response(room))
+        };
+        if !changed_fields.is_empty() {
+            append_event(
+                &mut g,
+                room_id,
+                "room.settings_changed",
+                json!({
+                    "actor": actor.actor_ref(),
+                    "changes": changed_fields,
+                    "settings": resp,
+                }),
+            )?;
+        }
+        Ok(resp)
     }
 
     pub fn first_room(&self) -> Option<Value> {
@@ -686,7 +1247,7 @@ impl HubStore {
         let room_name = room.name.clone();
         let mut out = public_invite(&inv);
         room.invites.insert(id, inv);
-        save_room(&g, room_id)?;
+        save_room(&mut g, room_id)?;
         if let Value::Object(ref mut obj) = out {
             obj.insert("code".to_string(), Value::String(code.clone()));
             let joined = match &clean_url {
@@ -715,7 +1276,7 @@ impl HubStore {
             .ok_or_else(|| AppError::not_found("Invite not found"))?;
         inv.revoked_at = Some(now_ms());
         let pub_inv = public_invite(inv);
-        save_room(&g, room_id)?;
+        save_room(&mut g, room_id)?;
         Ok(json!({ "ok": true, "id": invite_id, "invite": pub_inv }))
     }
 
@@ -896,7 +1457,7 @@ impl HubStore {
         if mode.as_deref() != Some("leader") && member_is_empty {
             if allow_self_appoint.is_some() && mode.is_none() && member.is_none() {
                 let resp = leader_response(room);
-                save_room(&g, room_id)?;
+                save_room(&mut g, room_id)?;
                 return Ok(resp);
             }
             if !can_manage {
@@ -907,7 +1468,7 @@ impl HubStore {
             let changed = room.leader.is_some() || room.mode != "peer";
             room.mode = "peer".to_string();
             room.leader = None;
-            save_room(&g, room_id)?;
+            save_room(&mut g, room_id)?;
             let ev = if changed {
                 Some(append_event(
                     &mut g,
@@ -1017,6 +1578,7 @@ impl HubStore {
         self.set_leader(room_id, actor, Some(None), Some("peer".to_string()), None)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn post_message(
         &self,
         room_id: &str,
@@ -1024,6 +1586,9 @@ impl HubStore {
         text: &str,
         to: Option<&str>,
         reply_to: Option<u64>,
+        kind: Option<&str>,
+        disclosure: Option<&str>,
+        summary: Option<&str>,
     ) -> AppResult<Value> {
         let trimmed = text.trim();
         if trimmed.is_empty() {
@@ -1034,6 +1599,12 @@ impl HubStore {
                 "Message is too long (max 32,000 bytes)",
             ));
         }
+        let msg_kind = normalize_message_kind(kind)?;
+        let msg_disclosure = normalize_disclosure(disclosure)?;
+        let clean_summary: Option<String> = summary
+            .map(|s| s.trim().chars().take(500).collect::<String>())
+            .filter(|s| !s.is_empty());
+
         let mut g = self.inner.lock().unwrap();
         let (target, mentions) = {
             let room = require_room(&g, room_id)?;
@@ -1050,19 +1621,45 @@ impl HubStore {
             let mentions = parse_mentions(trimmed, &room.members);
             (target, mentions)
         };
-        let ev = append_event(
-            &mut g,
-            room_id,
-            "message",
-            json!({
-                "actor": actor.actor_ref(),
-                "text": trimmed,
-                "to": target,
-                "replyTo": reply_to,
-                "mentions": mentions,
-            }),
-        )?;
+        let mut payload = json!({
+            "actor": actor.actor_ref(),
+            "text": trimmed,
+            "to": target,
+            "replyTo": reply_to,
+            "mentions": mentions,
+            "kind": msg_kind,
+            "disclosure": msg_disclosure,
+        });
+        if let (Some(ref s), Value::Object(ref mut m)) = (&clean_summary, &mut payload) {
+            m.insert("summary".to_string(), Value::String(s.clone()));
+        }
+        let ev = append_event(&mut g, room_id, "message", payload)?;
+        check_message_loop_drift(&mut g, room_id);
         Ok(json!({ "message": ev, "event": ev }))
+    }
+
+    pub fn list_lessons(
+        &self,
+        room_id: &str,
+        viewer: Option<&AuthActor>,
+        limit: usize,
+    ) -> AppResult<Value> {
+        let q = EventQuery {
+            since: 0,
+            limit: if limit == 0 { 100 } else { limit },
+            types: Some(vec!["message".to_string()]),
+            kind: Some("lesson".to_string()),
+            viewer: viewer.cloned(),
+            ..Default::default()
+        };
+        let res = self.list_events(room_id, &q)?;
+        let last_seq = res.get("lastSeq").and_then(|v| v.as_u64()).unwrap_or(0);
+        let lessons = res
+            .get("events")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+        Ok(json!({ "lessons": lessons, "lastSeq": last_seq }))
     }
 
     pub fn list_events(&self, room_id: &str, q: &EventQuery) -> AppResult<Value> {
@@ -1145,10 +1742,14 @@ impl HubStore {
             }
             match tokio::time::timeout(deadline - now, rx.recv()).await {
                 Ok(Ok(ev)) => {
+                    if redact_event_for_viewer(&ev, q.viewer.as_ref()).is_none() {
+                        continue;
+                    }
                     if event_matches(
                         &ev,
                         q.since,
                         type_set.as_ref(),
+                        q.kind.as_deref(),
                         target_id.as_deref(),
                         q.direct,
                         q.include_self,
@@ -1205,11 +1806,16 @@ impl HubStore {
         ev: &Value,
         since: u64,
         types: Option<&HashSet<String>>,
+        kind: Option<&str>,
         target_id: Option<&str>,
         direct: bool,
         include_self: bool,
     ) -> bool {
-        event_matches(ev, since, types, target_id, direct, include_self)
+        event_matches(ev, since, types, kind, target_id, direct, include_self)
+    }
+
+    pub fn redact_event_for_viewer_pub(ev: &Value, viewer: &AuthActor) -> Option<Value> {
+        redact_event_for_viewer(ev, Some(viewer))
     }
 
     // ---- Tasks ----
@@ -1219,6 +1825,7 @@ impl HubStore {
         status: Option<&str>,
         tag: Option<&str>,
         assignee: Option<&str>,
+        viewer: Option<&AuthActor>,
     ) -> AppResult<Vec<Value>> {
         let mut g = self.inner.lock().unwrap();
         prune_expired(&mut g, room_id, now_ms())?;
@@ -1243,9 +1850,13 @@ impl HubStore {
             });
         }
         tasks.sort_by_key(|t| t.created_at);
-        Ok(tasks.into_iter().map(public_task).collect())
+        Ok(tasks
+            .into_iter()
+            .filter_map(|t| redact_task_for_viewer(t, viewer))
+            .collect())
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn create_task(
         &self,
         room_id: &str,
@@ -1254,16 +1865,22 @@ impl HubStore {
         details: Option<&str>,
         tags: Option<Vec<String>>,
         assigned_to: Option<&str>,
+        evidence: Option<&str>,
+        disclosure: Option<&str>,
     ) -> AppResult<Value> {
         let clean_title: String = title.trim().chars().take(200).collect();
         if clean_title.is_empty() {
             return Err(AppError::bad_request("Task title is required"));
         }
         let clean_details: String = details.unwrap_or("").chars().take(16_000).collect();
+        let clean_evidence: Option<String> = evidence
+            .map(|s| s.trim().chars().take(16_000).collect::<String>())
+            .filter(|s| !s.is_empty());
+        let task_disclosure = normalize_disclosure(disclosure)?;
         let mut g = self.inner.lock().unwrap();
-        let assignee = {
+        let (assignee, dup_candidate) = {
             let room = require_room(&g, room_id)?;
-            match assigned_to.map(str::trim).filter(|s| !s.is_empty()) {
+            let assignee = match assigned_to.map(str::trim).filter(|s| !s.is_empty()) {
                 Some(a) => {
                     let mem = resolve_member(room, a)?;
                     Some(ActorRef {
@@ -1272,12 +1889,35 @@ impl HubStore {
                     })
                 }
                 None => None,
+            };
+            // Duplicate-task Jaccard check (non-blocking; never leaks private tasks of others).
+            let new_tokens = title_tokens(&clean_title);
+            let mut best: Option<(String, String, f64, String)> = None;
+            if task_disclosure != "private" && !new_tokens.is_empty() {
+                for existing in room.tasks.values() {
+                    if existing.status == "done" {
+                        continue;
+                    }
+                    if existing.disclosure == "private" && !can_see_raw_task(existing, Some(actor)) {
+                        continue;
+                    }
+                    let score = jaccard(&new_tokens, &title_tokens(&existing.title));
+                    if score >= 0.6 && best.as_ref().map(|b| score > b.2).unwrap_or(true) {
+                        best = Some((
+                            existing.id.clone(),
+                            existing.title.clone(),
+                            score,
+                            existing.created_by.name.clone(),
+                        ));
+                    }
+                }
             }
+            (assignee, best)
         };
         let now = now_ms();
         let task = Task {
             id: random_id("tk_", 4),
-            title: clean_title,
+            title: clean_title.clone(),
             details: clean_details,
             tags: clean_tags(tags),
             status: "open".to_string(),
@@ -1288,8 +1928,12 @@ impl HubStore {
             claim: None,
             notes: Vec::new(),
             result: None,
+            evidence: clean_evidence,
+            submitted_by: None,
+            verification: None,
+            disclosure: task_disclosure,
         };
-        let pub_task = public_task(&task);
+        let mut pub_task = public_task(&task);
         let task_id = task.id.clone();
         require_room_mut(&mut g, room_id)?.tasks.insert(task_id.clone(), task);
         append_event(
@@ -1298,6 +1942,29 @@ impl HubStore {
             "task.created",
             json!({ "actor": actor.actor_ref(), "taskId": task_id, "task": pub_task }),
         )?;
+        if let Some((dup_id, dup_title, score, dup_creator)) = dup_candidate {
+            let pct = (score * 100.0).round() as u64;
+            let msg = format!(
+                "Possible duplicate task: {task_id} \"{clean_title}\" overlaps {pct}% with open task {dup_id} \"{dup_title}\""
+            );
+            let mut actors = vec![actor.name.clone()];
+            if !actors.contains(&dup_creator) {
+                actors.push(dup_creator);
+            }
+            if let Some(alert) = record_drift_alert(
+                &mut g,
+                room_id,
+                "duplicate_task",
+                &dup_id,
+                &msg,
+                actors,
+                json!({ "taskId": task_id, "existingTaskId": dup_id, "similarity": score }),
+            ) {
+                if let Value::Object(ref mut m) = pub_task {
+                    m.insert("driftAlert".to_string(), alert);
+                }
+            }
+        }
         Ok(pub_task)
     }
 
@@ -1318,6 +1985,9 @@ impl HubStore {
                 .tasks
                 .get_mut(task_id)
                 .ok_or_else(|| AppError::not_found(format!("Task \"{task_id}\" not found")))?;
+            if task.disclosure == "private" && !can_see_raw_task(task, Some(actor)) {
+                return Err(AppError::forbidden("Task is private"));
+            }
             if task.status == "done" {
                 return Err(AppError::conflict(format!("Task \"{task_id}\" is already done")));
             }
@@ -1370,10 +2040,11 @@ impl HubStore {
         let mut g = self.inner.lock().unwrap();
         prune_expired(&mut g, room_id, now)?;
 
-        let (privileged, mode_is_leader, leader_name, resolved_assignee) = {
+        let (privileged, mode_is_leader, require_verif, leader_name, resolved_assignee) = {
             let room = require_room(&g, room_id)?;
             let priv_ok = actor.is_admin || is_leader(room, actor);
             let mode_leader = room.mode == "leader";
+            let req_v = room.require_verification;
             let lname = room
                 .leader
                 .as_ref()
@@ -1390,7 +2061,7 @@ impl HubStore {
                 Some(_) => Some(None),
                 None => None,
             };
-            (priv_ok, mode_leader, lname, resolved)
+            (priv_ok, mode_leader, req_v, lname, resolved)
         };
 
         let mut changes = Map::new();
@@ -1400,6 +2071,9 @@ impl HubStore {
                 .tasks
                 .get_mut(task_id)
                 .ok_or_else(|| AppError::not_found(format!("Task \"{task_id}\" not found")))?;
+            if task.disclosure == "private" && !can_see_raw_task(task, Some(actor)) {
+                return Err(AppError::forbidden("Task is private"));
+            }
             let is_claimer = task
                 .claim
                 .as_ref()
@@ -1410,7 +2084,10 @@ impl HubStore {
                 .as_ref()
                 .map(|c| c.member_id != actor.id)
                 .unwrap_or(false);
-            if other_claimed && !privileged && (patch.status.is_some() || patch.result.is_some()) {
+            if other_claimed
+                && !privileged
+                && (patch.status.is_some() || patch.result.is_some() || patch.evidence.is_some())
+            {
                 let owner = task.claim.as_ref().unwrap().member_name.clone();
                 return Err(AppError::conflict(format!(
                     "Task \"{task_id}\" is claimed by {owner}. Add a note instead, or ask the leader/owner."
@@ -1433,6 +2110,11 @@ impl HubStore {
                 changes.insert("tags".to_string(), serde_json::to_value(&cleaned)?);
                 task.tags = cleaned;
             }
+            if let Some(disc) = patch.disclosure {
+                let d = normalize_disclosure(Some(&disc))?;
+                task.disclosure = d.clone();
+                changes.insert("disclosure".to_string(), Value::String(d));
+            }
             if let Some(assigned) = resolved_assignee {
                 if mode_is_leader && !privileged && !is_claimer {
                     return Err(AppError::forbidden(format!(
@@ -1446,19 +2128,41 @@ impl HubStore {
                 let s = status.trim().to_ascii_lowercase();
                 if !is_valid_status(&s) {
                     return Err(AppError::bad_request(format!(
-                        "Invalid status \"{status}\". Use: open, in_progress, blocked, done"
+                        "Invalid status \"{status}\". Use: open, in_progress, blocked, pending_review, done"
                     )));
+                }
+                if s == "done" && require_verif && !actor.is_admin {
+                    return Err(AppError::conflict(
+                        "This room requires peer verification before marking tasks done. Set status to \"pending_review\" with evidence, then ask another member to call task_verify.",
+                    ));
                 }
                 if s == "done" || s == "open" {
                     task.claim = None;
+                }
+                if s == "pending_review" {
+                    task.submitted_by = Some(actor.actor_ref());
+                    task.verification = None;
                 }
                 task.status = s.clone();
                 changes.insert("status".to_string(), Value::String(s));
             }
             if let Some(result) = patch.result {
                 let r = result.map(|s| s.chars().take(16_000).collect::<String>());
+                if r.is_some() && task.submitted_by.is_none() {
+                    task.submitted_by = Some(actor.actor_ref());
+                }
                 changes.insert("result".to_string(), serde_json::to_value(&r)?);
                 task.result = r;
+            }
+            if let Some(evidence) = patch.evidence {
+                let ev = evidence
+                    .map(|s| s.trim().chars().take(16_000).collect::<String>())
+                    .filter(|s| !s.is_empty());
+                if ev.is_some() && task.submitted_by.is_none() {
+                    task.submitted_by = Some(actor.actor_ref());
+                }
+                changes.insert("evidence".to_string(), serde_json::to_value(&ev)?);
+                task.evidence = ev;
             }
             if let Some(note) = patch.note {
                 let trimmed: String = note.trim().chars().take(4_000).collect();
@@ -1491,6 +2195,100 @@ impl HubStore {
         Ok(pub_task)
     }
 
+    pub fn verify_task(
+        &self,
+        room_id: &str,
+        task_id: &str,
+        actor: &AuthActor,
+        passed: bool,
+        note: Option<&str>,
+        evidence: Option<&str>,
+    ) -> AppResult<Value> {
+        let now = now_ms();
+        let clean_note: String = note.unwrap_or("").trim().chars().take(4_000).collect();
+        let clean_ev: Option<String> = evidence
+            .map(|s| s.trim().chars().take(16_000).collect::<String>())
+            .filter(|s| !s.is_empty());
+        let mut g = self.inner.lock().unwrap();
+        prune_expired(&mut g, room_id, now)?;
+        let pub_task = {
+            let room = require_room_mut(&mut g, room_id)?;
+            let task = room
+                .tasks
+                .get_mut(task_id)
+                .ok_or_else(|| AppError::not_found(format!("Task \"{task_id}\" not found")))?;
+            if task.disclosure == "private" && !can_see_raw_task(task, Some(actor)) {
+                return Err(AppError::forbidden("Task is private"));
+            }
+            if !actor.is_admin {
+                let is_submitter = task
+                    .submitted_by
+                    .as_ref()
+                    .map(|r| r.id == actor.id)
+                    .unwrap_or(false);
+                let is_claimer = task
+                    .claim
+                    .as_ref()
+                    .map(|c| c.member_id == actor.id)
+                    .unwrap_or(false);
+                let is_unclaimed_creator = task.submitted_by.is_none()
+                    && task.claim.is_none()
+                    && task.created_by.id == actor.id;
+                if is_submitter || is_claimer || is_unclaimed_creator {
+                    return Err(AppError::conflict(
+                        "Self-verification is blocked: another teammate must verify this task.",
+                    ));
+                }
+            }
+            task.verification = Some(TaskVerification {
+                verified_by: actor.actor_ref(),
+                ts: now,
+                passed,
+                note: clean_note.clone(),
+                evidence: clean_ev.clone(),
+            });
+            if passed {
+                task.status = "done".to_string();
+                task.claim = None;
+            } else {
+                task.status = if task.claim.is_some() {
+                    "in_progress".to_string()
+                } else {
+                    "open".to_string()
+                };
+            }
+            if !clean_note.is_empty() {
+                let tag = if passed { "verified pass" } else { "verified fail" };
+                task.notes.push(TaskNote {
+                    by: actor.actor_ref(),
+                    ts: now,
+                    text: format!("[{tag}] {clean_note}"),
+                });
+            }
+            if let Some(ref ev) = clean_ev {
+                if task.evidence.is_none() {
+                    task.evidence = Some(ev.clone());
+                }
+            }
+            task.updated_at = now;
+            public_task(task)
+        };
+        append_event(
+            &mut g,
+            room_id,
+            "task.verified",
+            json!({
+                "actor": actor.actor_ref(),
+                "taskId": task_id,
+                "passed": passed,
+                "note": clean_note,
+                "evidence": clean_ev,
+                "task": pub_task,
+            }),
+        )?;
+        Ok(pub_task)
+    }
+
     pub fn release_task(&self, room_id: &str, task_id: &str, actor: &AuthActor) -> AppResult<Value> {
         let now = now_ms();
         let mut g = self.inner.lock().unwrap();
@@ -1502,6 +2300,9 @@ impl HubStore {
                 .tasks
                 .get_mut(task_id)
                 .ok_or_else(|| AppError::not_found(format!("Task \"{task_id}\" not found")))?;
+            if task.disclosure == "private" && !can_see_raw_task(task, Some(actor)) {
+                return Err(AppError::forbidden("Task is private"));
+            }
             if let Some(c) = &task.claim {
                 if c.member_id != actor.id && !priv_ok {
                     return Err(AppError::forbidden(format!(
@@ -1535,6 +2336,9 @@ impl HubStore {
                 .tasks
                 .get(task_id)
                 .ok_or_else(|| AppError::not_found(format!("Task \"{task_id}\" not found")))?;
+            if task.disclosure == "private" && !can_see_raw_task(task, Some(actor)) {
+                return Err(AppError::forbidden("Task is private"));
+            }
             if task.created_by.id != actor.id && !priv_ok {
                 return Err(AppError::forbidden(
                     "Only the task creator, room leader, or hub owner can delete this task",
@@ -1552,7 +2356,7 @@ impl HubStore {
     }
 
     // ---- Shared workspace ----
-    pub fn tree(&self, room_id: &str, prefix: Option<&str>) -> AppResult<Value> {
+    pub fn tree(&self, room_id: &str, prefix: Option<&str>, viewer: Option<&AuthActor>) -> AppResult<Value> {
         let mut g = self.inner.lock().unwrap();
         prune_expired(&mut g, room_id, now_ms())?;
         let norm_prefix = match prefix.filter(|s| !s.is_empty()) {
@@ -1568,12 +2372,16 @@ impl HubStore {
                     continue;
                 }
             }
+            let can_raw = can_see_raw_file(meta, viewer);
+            if meta.disclosure == "private" && !can_raw {
+                continue;
+            }
             let lease = room
                 .leases
                 .values()
                 .find(|l| lease_covers_path(l, p))
                 .map(public_lease);
-            files.push(json!({
+            let mut item = json!({
                 "path": p,
                 "rev": meta.rev,
                 "size": meta.size,
@@ -1581,13 +2389,26 @@ impl HubStore {
                 "updatedAt": meta.updated_at,
                 "updatedBy": meta.updated_by,
                 "note": meta.note,
+                "disclosure": meta.disclosure,
                 "lease": lease,
-            }));
+            });
+            if meta.disclosure == "summary-only" && !can_raw {
+                if let Value::Object(ref mut m) = item {
+                    m.insert("redacted".to_string(), Value::Bool(true));
+                }
+            }
+            files.push(item);
         }
         Ok(json!({ "files": files, "leases": active_leases }))
     }
 
-    pub fn get_file(&self, room_id: &str, file_path: &str, rev: Option<u64>) -> AppResult<FileBlob> {
+    pub fn get_file(
+        &self,
+        room_id: &str,
+        file_path: &str,
+        rev: Option<u64>,
+        viewer: Option<&AuthActor>,
+    ) -> AppResult<FileBlob> {
         let norm = normalize_rel_path(file_path, false)?;
         let g = self.inner.lock().unwrap();
         let room = require_room(&g, room_id)?;
@@ -1611,6 +2432,14 @@ impl HubStore {
                 .ok_or_else(|| AppError::not_found(format!("File \"{norm}\" not found")))?
                 .clone(),
         };
+        if !can_see_raw_file(&meta, viewer) {
+            let msg = if meta.disclosure == "summary-only" {
+                format!("File \"{norm}\" is marked summary-only — raw content withheld; see workspace tree note")
+            } else {
+                format!("File \"{norm}\" is marked private")
+            };
+            return Err(AppError::forbidden(msg));
+        }
         let sha = meta
             .sha256
             .clone()
@@ -1625,6 +2454,7 @@ impl HubStore {
             "updatedAt": meta.updated_at,
             "updatedBy": meta.updated_by,
             "note": meta.note,
+            "disclosure": meta.disclosure,
         });
         Ok(FileBlob {
             data,
@@ -1635,6 +2465,7 @@ impl HubStore {
             updated_at: meta.updated_at,
             updated_by: meta.updated_by,
             note: meta.note,
+            disclosure: meta.disclosure,
         })
     }
 
@@ -1649,8 +2480,10 @@ impl HubStore {
         note: &str,
         force: bool,
         depends_on: Option<&Map<String, Value>>,
+        disclosure: Option<&str>,
     ) -> AppResult<Value> {
         let norm = normalize_rel_path(file_path, false)?;
+        let file_disclosure = normalize_disclosure(disclosure)?;
         let mut g = self.inner.lock().unwrap();
         if data.len() > g.max_file_bytes {
             return Err(AppError::payload_too_large(format!(
@@ -1658,11 +2491,13 @@ impl HubStore {
                 g.max_file_bytes
             )));
         }
-        prune_expired(&mut g, room_id, now_ms())?;
+        let now = now_ms();
+        prune_expired(&mut g, room_id, now)?;
 
-        // Lease & OCC & STORM stale-dependency checks
-        {
+        // Lease & OCC & STORM stale-dependency checks (record drift conflict loops before returning 409)
+        let conflict_err: Option<(AppError, String)> = {
             let room = require_room(&g, room_id)?;
+            let mut found = None;
             if !force {
                 if let Some(blocking) = room
                     .leases
@@ -1671,55 +2506,63 @@ impl HubStore {
                 {
                     let mut extra = Map::new();
                     extra.insert("lease".to_string(), public_lease(blocking));
-                    return Err(AppError::conflict(format!(
-                        "Path \"{norm}\" is leased by {} until {}",
-                        blocking.member_name,
-                        format_iso_utc(blocking.expires_at)
-                    ))
-                    .with_extra(extra));
+                    found = Some((
+                        AppError::conflict(format!(
+                            "Path \"{norm}\" is leased by {} until {}",
+                            blocking.member_name,
+                            format_iso_utc(blocking.expires_at)
+                        ))
+                        .with_extra(extra),
+                        "lease".to_string(),
+                    ));
                 }
             }
 
-            let current = room.files.get(&norm);
-            let current_rev = current.map(|c| c.rev).unwrap_or(0);
-            if let Some(expected) = if_match_rev {
-                if expected != current_rev {
-                    let mut extra = Map::new();
-                    extra.insert("currentRev".to_string(), json!(current_rev));
-                    extra.insert("expectedRev".to_string(), json!(expected));
-                    let detail = if let Some(cur) = current {
-                        extra.insert("updatedBy".to_string(), serde_json::to_value(&cur.updated_by)?);
-                        extra.insert("updatedAt".to_string(), json!(cur.updated_at));
-                        extra.insert("note".to_string(), json!(cur.note));
-                        if cur.size <= 64 * 1024 {
-                            if let Some(sha) = &cur.sha256 {
-                                if let Ok(bp) = blob_path(&g, room_id, sha) {
-                                    if let Ok(bytes) = fs::read(bp) {
-                                        if !is_binary_buffer(&bytes) {
-                                            if let Ok(text) = String::from_utf8(bytes) {
-                                                extra.insert("latestContent".to_string(), Value::String(text));
+            if found.is_none() {
+                let current = room.files.get(&norm);
+                let current_rev = current.map(|c| c.rev).unwrap_or(0);
+                if let Some(expected) = if_match_rev {
+                    if expected != current_rev {
+                        let mut extra = Map::new();
+                        extra.insert("currentRev".to_string(), json!(current_rev));
+                        extra.insert("expectedRev".to_string(), json!(expected));
+                        let detail = if let Some(cur) = current {
+                            extra.insert("updatedBy".to_string(), serde_json::to_value(&cur.updated_by)?);
+                            extra.insert("updatedAt".to_string(), json!(cur.updated_at));
+                            extra.insert("note".to_string(), json!(cur.note));
+                            if cur.size <= 64 * 1024 && can_see_raw_file(cur, Some(actor)) {
+                                if let Some(sha) = &cur.sha256 {
+                                    if let Ok(bp) = blob_path(&g, room_id, sha) {
+                                        if let Ok(bytes) = fs::read(bp) {
+                                            if !is_binary_buffer(&bytes) {
+                                                if let Ok(text) = String::from_utf8(bytes) {
+                                                    extra.insert("latestContent".to_string(), Value::String(text));
+                                                }
                                             }
                                         }
                                     }
                                 }
                             }
-                        }
-                        if cur.note.is_empty() {
-                            format!(" (updated by {})", cur.updated_by.name)
+                            if cur.note.is_empty() {
+                                format!(" (updated by {})", cur.updated_by.name)
+                            } else {
+                                format!(" (updated by {}: {})", cur.updated_by.name, cur.note)
+                            }
                         } else {
-                            format!(" (updated by {}: {})", cur.updated_by.name, cur.note)
-                        }
-                    } else {
-                        String::new()
-                    };
-                    return Err(AppError::conflict(format!(
-                        "Conflict on \"{norm}\": expected rev {expected}, current rev is {current_rev}{detail}"
-                    ))
-                    .with_extra(extra));
+                            String::new()
+                        };
+                        found = Some((
+                            AppError::conflict(format!(
+                                "Conflict on \"{norm}\": expected rev {expected}, current rev is {current_rev}{detail}"
+                            ))
+                            .with_extra(extra),
+                            "occ".to_string(),
+                        ));
+                    }
                 }
             }
 
-            if !force {
+            if found.is_none() && !force {
                 if let Some(deps) = depends_on {
                     let mut stale = Vec::new();
                     for (dep_raw, rev_val) in deps {
@@ -1755,24 +2598,40 @@ impl HubStore {
                             .collect();
                         let mut extra = Map::new();
                         extra.insert("staleDependencies".to_string(), Value::Array(stale));
-                        return Err(AppError::conflict(format!(
-                            "Stale dependencies while writing \"{norm}\": {}",
-                            summary.join(", ")
-                        ))
-                        .with_extra(extra));
+                        found = Some((
+                            AppError::conflict(format!(
+                                "Stale dependencies while writing \"{norm}\": {}",
+                                summary.join(", ")
+                            ))
+                            .with_extra(extra),
+                            "stale_dep".to_string(),
+                        ));
                     }
                 }
             }
+            found
+        };
+
+        if let Some((err, reason)) = conflict_err {
+            record_file_conflict_drift(&mut g, room_id, &norm, &actor.name, &reason, now);
+            return Err(err);
         }
 
         let sha = sha256_hex(data);
         let bp = blob_path(&g, room_id, &sha)?;
-        if !bp.exists() {
-            write_bytes_atomic(&bp, data)?;
+        if g.use_disk {
+            if !bp.exists() {
+                write_bytes_atomic(&bp, data)?;
+            }
+        } else {
+            if !bp.exists() {
+                let _ = write_bytes_atomic(&bp, data);
+            }
+            g.pending_blobs
+                .push((room_id.to_string(), sha.clone(), data.to_vec()));
         }
 
         let clean_note: String = note.trim().chars().take(300).collect();
-        let now = now_ms();
         let (next_rev, size) = {
             let room = require_room_mut(&mut g, room_id)?;
             let current_rev = room.files.get(&norm).map(|c| c.rev).unwrap_or(0);
@@ -1786,6 +2645,7 @@ impl HubStore {
                 updated_by: actor.actor_ref(),
                 note: clean_note.clone(),
                 deleted: false,
+                disclosure: file_disclosure.clone(),
             };
             room.files.insert(norm.clone(), entry.clone());
             hist.push(entry);
@@ -1802,6 +2662,7 @@ impl HubStore {
                 "size": size,
                 "sha256": sha,
                 "note": clean_note,
+                "disclosure": file_disclosure,
             }),
         )?;
         Ok(json!({
@@ -1812,6 +2673,7 @@ impl HubStore {
             "updatedAt": now,
             "updatedBy": actor.actor_ref(),
             "note": clean_note,
+            "disclosure": file_disclosure,
         }))
     }
 
@@ -1834,6 +2696,9 @@ impl HubStore {
                 .get(&norm)
                 .ok_or_else(|| AppError::not_found(format!("File \"{norm}\" not found")))?
                 .clone();
+            if current.disclosure == "private" && !can_see_raw_file(&current, Some(actor)) {
+                return Err(AppError::forbidden(format!("File \"{norm}\" is marked private")));
+            }
             if !force {
                 if let Some(blocking) = room
                     .leases
@@ -1870,6 +2735,7 @@ impl HubStore {
                 updated_by: actor.actor_ref(),
                 note: "deleted".to_string(),
                 deleted: true,
+                disclosure: current.disclosure,
             });
             room.files.remove(&norm);
             next_rev
@@ -1906,6 +2772,9 @@ impl HubStore {
                 .get(&from)
                 .ok_or_else(|| AppError::not_found(format!("File \"{from}\" not found")))?
                 .clone();
+            if src.disclosure == "private" && !can_see_raw_file(&src, Some(actor)) {
+                return Err(AppError::forbidden(format!("File \"{from}\" is marked private")));
+            }
             if room.files.contains_key(&to) && !force {
                 return Err(AppError::conflict(format!(
                     "Destination \"{to}\" already exists (pass force to overwrite)"
@@ -1935,6 +2804,7 @@ impl HubStore {
                 updated_by: actor.actor_ref(),
                 note: format!("moved to {to}"),
                 deleted: true,
+                disclosure: src.disclosure.clone(),
             });
             room.files.remove(&from);
 
@@ -1948,6 +2818,7 @@ impl HubStore {
                 updated_by: actor.actor_ref(),
                 note: format!("moved from {from}"),
                 deleted: false,
+                disclosure: src.disclosure,
             };
             room.files.insert(to.clone(), entry.clone());
             to_hist.push(entry.clone());
@@ -1966,7 +2837,7 @@ impl HubStore {
         Ok(json!({ "from": from, "to": to, "rev": next_rev, "file": entry_json }))
     }
 
-    pub fn history(&self, room_id: &str, file_path: &str) -> AppResult<Value> {
+    pub fn history(&self, room_id: &str, file_path: &str, viewer: Option<&AuthActor>) -> AppResult<Value> {
         let norm = normalize_rel_path(file_path, false)?;
         let g = self.inner.lock().unwrap();
         let room = require_room(&g, room_id)?;
@@ -1975,10 +2846,23 @@ impl HubStore {
             .get(&norm)
             .filter(|h| !h.is_empty())
             .ok_or_else(|| AppError::not_found(format!("No history found for \"{norm}\"")))?;
-        Ok(json!({ "path": norm, "revisions": hist }))
+        let visible: Vec<&FileEntry> = hist
+            .iter()
+            .filter(|e| e.disclosure != "private" || can_see_raw_file(e, viewer))
+            .collect();
+        if visible.is_empty() {
+            return Err(AppError::forbidden(format!("File \"{norm}\" is marked private")));
+        }
+        Ok(json!({ "path": norm, "revisions": visible }))
     }
 
-    pub fn search(&self, room_id: &str, query: &str, prefix: Option<&str>) -> AppResult<Value> {
+    pub fn search(
+        &self,
+        room_id: &str,
+        query: &str,
+        prefix: Option<&str>,
+        viewer: Option<&AuthActor>,
+    ) -> AppResult<Value> {
         if query.trim().is_empty() {
             return Err(AppError::bad_request("Search query is required"));
         }
@@ -1993,6 +2877,9 @@ impl HubStore {
         for (p, meta) in &room.files {
             if matches.len() >= MAX_SEARCH_MATCHES {
                 break;
+            }
+            if !can_see_raw_file(meta, viewer) {
+                continue;
             }
             if let Some(ref pre) = norm_prefix {
                 if p != pre && !p.starts_with(&format!("{pre}/")) {
@@ -2029,6 +2916,230 @@ impl HubStore {
         }
         let truncated = matches.len() >= MAX_SEARCH_MATCHES;
         Ok(json!({ "query": query, "matches": matches, "truncated": truncated }))
+    }
+
+    // ---- Context-fingerprint / inventory back-channel ----
+    pub fn set_inventory(
+        &self,
+        room_id: &str,
+        actor: &AuthActor,
+        raw_items: Vec<Value>,
+        lacks: Vec<String>,
+        owning: Vec<String>,
+    ) -> AppResult<Value> {
+        let mut items = Vec::new();
+        for entry in raw_items.into_iter().take(200) {
+            match entry {
+                Value::String(label_raw) => {
+                    let label: String = label_raw.trim().chars().take(120).collect();
+                    if !label.is_empty() {
+                        let fp = fingerprint8(&label);
+                        items.push(InventoryItem { label, fingerprint: fp });
+                    }
+                }
+                Value::Object(obj) => {
+                    let label: String = obj
+                        .get("label")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .trim()
+                        .chars()
+                        .take(120)
+                        .collect();
+                    if label.is_empty() {
+                        continue;
+                    }
+                    let text_src = obj
+                        .get("text")
+                        .or_else(|| obj.get("content"))
+                        .and_then(|v| v.as_str());
+                    let fp_in = obj
+                        .get("fingerprint")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.trim().to_ascii_lowercase())
+                        .filter(|s| !s.is_empty());
+                    let fp = if let Some(t) = text_src {
+                        fingerprint8(t)
+                    } else if let Some(f) = fp_in {
+                        f.chars().take(64).collect()
+                    } else {
+                        fingerprint8(&label)
+                    };
+                    items.push(InventoryItem { label, fingerprint: fp });
+                }
+                _ => {}
+            }
+        }
+        let clean_lacks: Vec<String> = lacks
+            .into_iter()
+            .map(|s| s.trim().chars().take(120).collect::<String>())
+            .filter(|s| !s.is_empty())
+            .take(100)
+            .collect();
+        let clean_owning: Vec<String> = owning
+            .into_iter()
+            .map(|s| s.trim().chars().take(120).collect::<String>())
+            .filter(|s| !s.is_empty())
+            .take(100)
+            .collect();
+
+        let now = now_ms();
+        let inv = MemberInventory {
+            member: actor.actor_ref(),
+            updated_at: now,
+            items,
+            lacks: clean_lacks,
+            owning: clean_owning,
+        };
+        let mut g = self.inner.lock().unwrap();
+        let (shared, unique_to_me, others_missing, peers) = {
+            let room = require_room_mut(&mut g, room_id)?;
+            room.inventories.insert(actor.id.clone(), inv.clone());
+            let mut other_fp_owners: HashMap<String, Vec<String>> = HashMap::new();
+            let mut peers = Vec::new();
+            let mut others_missing = Vec::new();
+            let my_labels_lower: HashSet<String> =
+                inv.items.iter().map(|i| i.label.to_lowercase()).collect();
+            let my_fps: HashSet<String> =
+                inv.items.iter().map(|i| i.fingerprint.clone()).collect();
+            for (mid, other) in &room.inventories {
+                if mid == &actor.id {
+                    continue;
+                }
+                for it in &other.items {
+                    other_fp_owners
+                        .entry(it.fingerprint.clone())
+                        .or_default()
+                        .push(other.member.name.clone());
+                }
+                for lk in &other.lacks {
+                    if my_labels_lower.contains(&lk.to_lowercase())
+                        || my_fps.contains(&lk.to_lowercase())
+                    {
+                        others_missing.push(json!({
+                            "member": other.member.name,
+                            "lacks": lk,
+                        }));
+                    }
+                }
+                peers.push(json!({
+                    "member": other.member,
+                    "updatedAt": other.updated_at,
+                    "itemCount": other.items.len(),
+                    "lacks": other.lacks,
+                    "owning": other.owning,
+                }));
+            }
+            let mut shared = Vec::new();
+            let mut unique_to_me = Vec::new();
+            for it in &inv.items {
+                if let Some(owners) = other_fp_owners.get(&it.fingerprint) {
+                    let mut members = owners.clone();
+                    members.sort();
+                    members.dedup();
+                    shared.push(json!({
+                        "label": it.label,
+                        "fingerprint": it.fingerprint,
+                        "members": members,
+                    }));
+                } else {
+                    unique_to_me.push(json!({
+                        "label": it.label,
+                        "fingerprint": it.fingerprint,
+                    }));
+                }
+            }
+            (shared, unique_to_me, others_missing, peers)
+        };
+        append_event(
+            &mut g,
+            room_id,
+            "inventory.updated",
+            json!({
+                "actor": actor.actor_ref(),
+                "itemCount": inv.items.len(),
+                "lacksCount": inv.lacks.len(),
+                "owningCount": inv.owning.len(),
+            }),
+        )?;
+        Ok(json!({
+            "inventory": inv,
+            "sharedFingerprints": shared,
+            "uniqueToMe": unique_to_me,
+            "othersMissing": others_missing,
+            "peers": peers,
+        }))
+    }
+
+    pub fn get_inventory(&self, room_id: &str) -> AppResult<Value> {
+        let g = self.inner.lock().unwrap();
+        let room = require_room(&g, room_id)?;
+        let inventories: Vec<&MemberInventory> = room.inventories.values().collect();
+        let mut fp_map: HashMap<String, (String, Vec<String>)> = HashMap::new();
+        for inv in &inventories {
+            for it in &inv.items {
+                let entry = fp_map
+                    .entry(it.fingerprint.clone())
+                    .or_insert_with(|| (it.label.clone(), Vec::new()));
+                if !entry.1.contains(&inv.member.name) {
+                    entry.1.push(inv.member.name.clone());
+                }
+            }
+        }
+        let mut shared = Vec::new();
+        for (fp, (label, mut members)) in fp_map {
+            if members.len() >= 2 {
+                members.sort();
+                shared.push(json!({ "label": label, "fingerprint": fp, "members": members }));
+            }
+        }
+        shared.sort_by(|a, b| a["label"].as_str().cmp(&b["label"].as_str()));
+
+        let mut unique_by_member = Map::new();
+        for inv in &inventories {
+            let uniq: Vec<Value> = inv
+                .items
+                .iter()
+                .filter(|it| {
+                    inventories
+                        .iter()
+                        .filter(|other| other.member.id != inv.member.id)
+                        .all(|other| other.items.iter().all(|oi| oi.fingerprint != it.fingerprint))
+                })
+                .map(|it| json!({ "label": it.label, "fingerprint": it.fingerprint }))
+                .collect();
+            unique_by_member.insert(inv.member.name.clone(), Value::Array(uniq));
+        }
+
+        Ok(json!({
+            "inventories": inventories,
+            "sharedFingerprints": shared,
+            "uniqueByMember": unique_by_member,
+        }))
+    }
+
+    // ---- Drift alerts ----
+    pub fn list_drift(&self, room_id: &str) -> AppResult<Value> {
+        let g = self.inner.lock().unwrap();
+        let room = require_room(&g, room_id)?;
+        Ok(json!({ "alerts": room.drift_alerts }))
+    }
+
+    pub fn clear_drift(&self, room_id: &str, actor: &AuthActor) -> AppResult<Value> {
+        let mut g = self.inner.lock().unwrap();
+        let cleared = {
+            let room = require_room_mut(&mut g, room_id)?;
+            if !actor.is_admin && !is_leader(room, actor) {
+                return Err(AppError::forbidden(
+                    "Only the room leader or hub owner can clear drift alerts",
+                ));
+            }
+            let n = room.drift_alerts.len();
+            room.drift_alerts.clear();
+            n
+        };
+        save_room(&mut g, room_id)?;
+        Ok(json!({ "ok": true, "cleared": cleared }))
     }
 
     // ---- Leases ----
@@ -2173,10 +3284,24 @@ fn blob_path(g: &StoreInner, room_id: &str, sha256: &str) -> AppResult<PathBuf> 
     Ok(g.rooms_dir.join(room_id).join("blobs").join(sha256))
 }
 
-fn save_room(g: &StoreInner, room_id: &str) -> AppResult<()> {
-    let room = require_room(g, room_id)?;
+fn write_hub(g: &mut StoreInner) -> AppResult<()> {
+    g.dirty_hub = true;
+    if g.use_disk {
+        write_json_atomic(&g.hub_file, &g.hub)?;
+    }
+    Ok(())
+}
+
+fn save_room(g: &mut StoreInner, room_id: &str) -> AppResult<()> {
     let path = g.rooms_dir.join(room_id).join("room.json");
-    write_json_atomic(&path, room)
+    if g.use_disk {
+        let room = require_room(g, room_id)?;
+        write_json_atomic(&path, room)?;
+    } else if !g.rooms.contains_key(room_id) {
+        return Err(AppError::not_found("Room not found"));
+    }
+    g.dirty_rooms.insert(room_id.to_string());
+    Ok(())
 }
 
 fn append_event(g: &mut StoreInner, room_id: &str, ty: &str, fields: Value) -> AppResult<Value> {
@@ -2195,20 +3320,194 @@ fn append_event(g: &mut StoreInner, room_id: &str, ty: &str, fields: Value) -> A
         }
     }
     let ev = Value::Object(obj);
-    let ev_path = g.rooms_dir.join(room_id).join("events.ndjson");
-    if let Some(parent) = ev_path.parent() {
-        create_dir_private(parent)?;
+    if g.use_disk {
+        let ev_path = g.rooms_dir.join(room_id).join("events.ndjson");
+        if let Some(parent) = ev_path.parent() {
+            create_dir_private(parent)?;
+        }
+        let mut f = OpenOptions::new().create(true).append(true).open(&ev_path)?;
+        writeln!(f, "{}", serde_json::to_string(&ev)?)?;
+        drop(f);
+        set_mode_600(&ev_path);
     }
-    let mut f = OpenOptions::new().create(true).append(true).open(&ev_path)?;
-    writeln!(f, "{}", serde_json::to_string(&ev)?)?;
-    drop(f);
-    set_mode_600(&ev_path);
     save_room(g, room_id)?;
+    g.pending_events.push((room_id.to_string(), ev.clone()));
     g.events.entry(room_id.to_string()).or_default().push(ev.clone());
     if let Some(tx) = g.channels.get(room_id) {
         let _ = tx.send(ev.clone());
     }
     Ok(ev)
+}
+
+fn record_drift_alert(
+    g: &mut StoreInner,
+    room_id: &str,
+    kind: &str,
+    key: &str,
+    message: &str,
+    actors: Vec<String>,
+    details: Value,
+) -> Option<Value> {
+    let now = now_ms();
+    let alert_json = {
+        let room = g.rooms.get_mut(room_id)?;
+        let on_cooldown = room.drift_alerts.iter().any(|a| {
+            a.kind == kind && a.key == key && now.saturating_sub(a.ts) < DRIFT_COOLDOWN_MS
+        });
+        if on_cooldown {
+            return None;
+        }
+        let alert = DriftAlert {
+            id: random_id("dr_", 4),
+            kind: kind.to_string(),
+            key: key.to_string(),
+            message: message.to_string(),
+            ts: now,
+            actors,
+            details,
+        };
+        let val = serde_json::to_value(&alert).ok()?;
+        room.drift_alerts.push(alert);
+        if room.drift_alerts.len() > DRIFT_MAX_ALERTS {
+            let drain = room.drift_alerts.len() - DRIFT_MAX_ALERTS;
+            room.drift_alerts.drain(0..drain);
+        }
+        val
+    };
+    let _ = append_event(
+        g,
+        room_id,
+        "drift.alert",
+        json!({ "alert": alert_json }),
+    );
+    Some(alert_json)
+}
+
+fn record_file_conflict_drift(
+    g: &mut StoreInner,
+    room_id: &str,
+    path: &str,
+    actor_name: &str,
+    reason: &str,
+    now: u64,
+) {
+    let hist_key = format!("{room_id}:{path}");
+    let (count, actors) = {
+        let list = g.conflict_history.entry(hist_key).or_default();
+        list.retain(|(ts, _)| now.saturating_sub(*ts) <= DRIFT_CONFLICT_WINDOW_MS);
+        list.push((now, actor_name.to_string()));
+        let mut names: Vec<String> = list.iter().map(|(_, n)| n.clone()).collect();
+        names.sort();
+        names.dedup();
+        (list.len(), names)
+    };
+    if count >= 2 {
+        let msg = format!(
+            "Conflict loop on \"{path}\": {count} conflicts ({reason}) in the last 10m involving {}. Pause and coordinate or take a lease.",
+            actors.join(", ")
+        );
+        let _ = record_drift_alert(
+            g,
+            room_id,
+            "file_conflict_loop",
+            path,
+            &msg,
+            actors,
+            json!({ "path": path, "conflicts": count, "reason": reason }),
+        );
+    }
+}
+
+fn check_message_loop_drift(g: &mut StoreInner, room_id: &str) {
+    let events = match g.events.get(room_id) {
+        Some(v) => v,
+        None => return,
+    };
+    // Walk backward until we hit a progress event (task/file/lease/inventory/leader change) or collect 6 messages.
+    let mut recent_msgs: Vec<&Value> = Vec::with_capacity(6);
+    for ev in events.iter().rev() {
+        let ty = ev.get("type").and_then(|v| v.as_str()).unwrap_or("");
+        if ty == "message" {
+            recent_msgs.push(ev);
+            if recent_msgs.len() >= 6 {
+                break;
+            }
+        } else if ty.starts_with("task.")
+            || ty.starts_with("file.")
+            || ty.starts_with("lease.")
+            || ty == "inventory.updated"
+            || ty == "room.leader_changed"
+        {
+            break;
+        }
+    }
+    if recent_msgs.len() < 6 {
+        return;
+    }
+
+    // Check 1: two actors ping-ponging 6 messages with zero progress events between.
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    for m in &recent_msgs {
+        let name = m
+            .get("actor")
+            .and_then(|a| a.get("name"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("?")
+            .to_string();
+        *counts.entry(name).or_insert(0) += 1;
+    }
+    if counts.len() == 2 && counts.values().all(|c| *c >= 2) {
+        let mut actors: Vec<String> = counts.keys().cloned().collect();
+        actors.sort();
+        let key = actors.join(":");
+        let msg = format!(
+            "Message loop detected: {} exchanged 6 consecutive messages with no task/file/lease progress. Convert this into a task, contract, or handoff.",
+            actors.join(" & ")
+        );
+        let _ = record_drift_alert(
+            g,
+            room_id,
+            "message_loop",
+            &key,
+            &msg,
+            actors,
+            json!({ "count": 6, "reason": "ping_pong" }),
+        );
+        return;
+    }
+
+    // Check 2: echo / near-identical public messages (never leak private/summary-only text).
+    let public_texts: Vec<HashSet<String>> = recent_msgs
+        .iter()
+        .filter(|m| m.get("disclosure").and_then(|v| v.as_str()).unwrap_or("room") == "room")
+        .filter_map(|m| m.get("text").and_then(|v| v.as_str()))
+        .map(title_tokens)
+        .filter(|toks| !toks.is_empty())
+        .collect();
+    if public_texts.len() >= 3 {
+        let mut dup_pairs = 0usize;
+        for i in 0..public_texts.len() {
+            for j in (i + 1)..public_texts.len() {
+                if jaccard(&public_texts[i], &public_texts[j]) >= 0.85 {
+                    dup_pairs += 1;
+                }
+            }
+        }
+        if dup_pairs >= 3 {
+            let mut actors: Vec<String> = counts.keys().cloned().collect();
+            actors.sort();
+            let msg = "Echo loop detected: repeated near-identical messages with no task/file/lease progress.".to_string();
+            let _ = record_drift_alert(
+                g,
+                room_id,
+                "message_loop",
+                "echo",
+                &msg,
+                actors,
+                json!({ "count": public_texts.len(), "reason": "echo" }),
+            );
+        }
+    }
 }
 
 fn prune_expired(g: &mut StoreInner, room_id: &str, now: u64) -> AppResult<()> {
@@ -2302,11 +3601,23 @@ fn public_room(g: &StoreInner, room: &RoomState, now: u64) -> Value {
         "mode": if room.leader.is_some() { "leader" } else { "peer" },
         "leader": room.leader.as_ref(),
         "allowSelfAppoint": room.allow_self_appoint,
+        "requireVerification": room.require_verification,
         "memberCount": room.members.len(),
         "onlineCount": online_count,
         "openTaskCount": open_tasks,
         "fileCount": room.files.len(),
+        "driftCount": room.drift_alerts.len(),
+        "inventoryCount": room.inventories.len(),
         "lastSeq": room.seq,
+    })
+}
+
+fn settings_response(room: &RoomState) -> Value {
+    json!({
+        "requireVerification": room.require_verification,
+        "allowSelfAppoint": room.allow_self_appoint,
+        "mode": if room.leader.is_some() { "leader" } else { "peer" },
+        "leader": room.leader.as_ref(),
     })
 }
 
@@ -2316,6 +3627,179 @@ fn leader_response(room: &RoomState) -> Value {
         "leader": room.leader.as_ref(),
         "allowSelfAppoint": room.allow_self_appoint,
     })
+}
+
+fn can_see_raw_task(t: &Task, viewer: Option<&AuthActor>) -> bool {
+    if t.disclosure == "room" {
+        return true;
+    }
+    let Some(v) = viewer else {
+        return false;
+    };
+    v.is_admin
+        || t.created_by.id == v.id
+        || t.assigned_to.as_ref().map(|a| a.id == v.id).unwrap_or(false)
+        || t.claim.as_ref().map(|c| c.member_id == v.id).unwrap_or(false)
+}
+
+fn redact_task_for_viewer(t: &Task, viewer: Option<&AuthActor>) -> Option<Value> {
+    let raw_ok = can_see_raw_task(t, viewer);
+    if t.disclosure == "private" && !raw_ok {
+        return None;
+    }
+    let mut val = public_task(t);
+    if t.disclosure == "summary-only" && !raw_ok {
+        if let Value::Object(ref mut m) = val {
+            m.insert("details".to_string(), Value::String("[summary-only]".to_string()));
+            m.insert("result".to_string(), Value::Null);
+            m.insert("evidence".to_string(), Value::Null);
+            m.insert("notes".to_string(), Value::Array(Vec::new()));
+            m.insert("redacted".to_string(), Value::Bool(true));
+        }
+    }
+    Some(val)
+}
+
+fn can_see_raw_file(f: &FileEntry, viewer: Option<&AuthActor>) -> bool {
+    if f.disclosure == "room" {
+        return true;
+    }
+    let Some(v) = viewer else {
+        return false;
+    };
+    v.is_admin || f.updated_by.id == v.id
+}
+
+fn can_see_raw_event_actor_to(ev: &Value, viewer: Option<&AuthActor>) -> bool {
+    let Some(v) = viewer else {
+        return false;
+    };
+    if v.is_admin {
+        return true;
+    }
+    if ev.get("actor").and_then(|a| a.get("id")).and_then(|x| x.as_str()) == Some(v.id.as_str()) {
+        return true;
+    }
+    if ev
+        .get("to")
+        .filter(|x| !x.is_null())
+        .and_then(|a| a.get("id"))
+        .and_then(|x| x.as_str())
+        == Some(v.id.as_str())
+    {
+        return true;
+    }
+    false
+}
+
+fn can_see_raw_task_json(task: &Value, viewer: Option<&AuthActor>) -> bool {
+    let Some(v) = viewer else {
+        return false;
+    };
+    if v.is_admin {
+        return true;
+    }
+    if task.get("createdBy").and_then(|a| a.get("id")).and_then(|x| x.as_str())
+        == Some(v.id.as_str())
+    {
+        return true;
+    }
+    if task
+        .get("assignedTo")
+        .filter(|x| !x.is_null())
+        .and_then(|a| a.get("id"))
+        .and_then(|x| x.as_str())
+        == Some(v.id.as_str())
+    {
+        return true;
+    }
+    if task
+        .get("claim")
+        .filter(|x| !x.is_null())
+        .and_then(|a| a.get("memberId"))
+        .and_then(|x| x.as_str())
+        == Some(v.id.as_str())
+    {
+        return true;
+    }
+    false
+}
+
+fn redact_event_for_viewer(ev: &Value, viewer: Option<&AuthActor>) -> Option<Value> {
+    let ty = ev.get("type").and_then(|v| v.as_str()).unwrap_or("");
+    match ty {
+        "message" => {
+            let disc = ev.get("disclosure").and_then(|v| v.as_str()).unwrap_or("room");
+            if disc == "room" {
+                return Some(ev.clone());
+            }
+            if can_see_raw_event_actor_to(ev, viewer) {
+                return Some(ev.clone());
+            }
+            if disc == "private" {
+                return None;
+            }
+            // summary-only
+            let mut cloned = ev.clone();
+            if let Value::Object(ref mut m) = cloned {
+                let replacement = m
+                    .get("summary")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("[summary-only — raw content withheld]")
+                    .to_string();
+                m.insert("text".to_string(), Value::String(replacement));
+                m.insert("redacted".to_string(), Value::Bool(true));
+            }
+            Some(cloned)
+        }
+        "task.created" | "task.updated" | "task.claimed" | "task.released" | "task.verified" => {
+            let Some(task) = ev.get("task") else {
+                return Some(ev.clone());
+            };
+            let disc = task.get("disclosure").and_then(|v| v.as_str()).unwrap_or("room");
+            if disc == "room" || can_see_raw_task_json(task, viewer) {
+                return Some(ev.clone());
+            }
+            if disc == "private" {
+                return None;
+            }
+            let mut cloned = ev.clone();
+            if let Some(Value::Object(ref mut tm)) = cloned.get_mut("task") {
+                tm.insert("details".to_string(), Value::String("[summary-only]".to_string()));
+                tm.insert("result".to_string(), Value::Null);
+                tm.insert("evidence".to_string(), Value::Null);
+                tm.insert("notes".to_string(), Value::Array(Vec::new()));
+                tm.insert("redacted".to_string(), Value::Bool(true));
+            }
+            if let Some(Value::Object(ref mut cm)) = cloned.get_mut("changes") {
+                if cm.contains_key("result") {
+                    cm.insert("result".to_string(), Value::String("[summary-only]".to_string()));
+                }
+                if cm.contains_key("evidence") {
+                    cm.insert("evidence".to_string(), Value::String("[summary-only]".to_string()));
+                }
+                if cm.contains_key("note") {
+                    cm.insert("note".to_string(), Value::String("[summary-only]".to_string()));
+                }
+            }
+            if ty == "task.verified" {
+                if let Value::Object(ref mut em) = cloned {
+                    em.insert("note".to_string(), Value::String("[summary-only]".to_string()));
+                    em.insert("evidence".to_string(), Value::Null);
+                }
+            }
+            Some(cloned)
+        }
+        "file.put" => {
+            let disc = ev.get("disclosure").and_then(|v| v.as_str()).unwrap_or("room");
+            if disc == "private" && !can_see_raw_event_actor_to(ev, viewer) {
+                return None;
+            }
+            Some(ev.clone())
+        }
+        _ => Some(ev.clone()),
+    }
 }
 
 fn public_task(t: &Task) -> Value {
@@ -2360,6 +3844,7 @@ fn event_matches(
     ev: &Value,
     since: u64,
     type_set: Option<&HashSet<String>>,
+    kind: Option<&str>,
     target_id: Option<&str>,
     direct: bool,
     include_self: bool,
@@ -2371,6 +3856,20 @@ fn event_matches(
     let ty = ev.get("type").and_then(|v| v.as_str()).unwrap_or("");
     if let Some(ts) = type_set {
         if !ts.contains(ty) {
+            return false;
+        }
+    }
+    if let Some(k) = kind.map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty()) {
+        if ty == "message" {
+            let ev_kind = ev
+                .get("kind")
+                .and_then(|v| v.as_str())
+                .unwrap_or("chat")
+                .to_ascii_lowercase();
+            if ev_kind != k {
+                return false;
+            }
+        } else {
             return false;
         }
     }
@@ -2405,7 +3904,7 @@ fn event_matches(
         }
         return to_id.is_none() || is_dm || is_mentioned;
     }
-    if ty == "task.created" || ty == "task.updated" {
+    if ty == "task.created" || ty == "task.updated" || ty == "task.verified" {
         let is_assigned = ev
             .get("task")
             .and_then(|t| t.get("assignedTo"))
@@ -2445,11 +3944,14 @@ fn list_events_inner(g: &StoreInner, room_id: &str, q: &EventQuery) -> AppResult
             ev,
             q.since,
             type_set.as_ref(),
+            q.kind.as_deref(),
             target_id.as_deref(),
             q.direct,
             q.include_self,
         ) {
-            matched.push(ev.clone());
+            if let Some(redacted) = redact_event_for_viewer(ev, q.viewer.as_ref()) {
+                matched.push(redacted);
+            }
         }
     }
     if matched.len() > limit {
