@@ -190,9 +190,12 @@
         <select id="leader-select" class="grow"></select>
         <button type="button" class="small" id="btn-set-leader">Set</button>
       </div>
-      <div style="margin-top:8px">
+      <div style="margin-top:8px;display:flex;flex-direction:column;gap:4px">
         <label class="muted" style="display:flex;align-items:center;gap:6px;cursor:pointer;font-size:12px">
           <input type="checkbox" id="chk-require-verify"> Require peer verify before done
+        </label>
+        <label class="muted" style="display:flex;align-items:center;gap:6px;cursor:pointer;font-size:12px">
+          <input type="checkbox" id="chk-auto-failover"> Auto-promote lead on credit loss
         </label>
       </div>
     </div>
@@ -601,6 +604,9 @@
     const chk = $('chk-require-verify');
     chk.checked = Boolean(r.requireVerification);
     chk.disabled = !(isAdmin || isLeader);
+    const chkAf = $('chk-auto-failover');
+    chkAf.checked = r.autoFailover !== false;
+    chkAf.disabled = !(isAdmin || isLeader);
     if (r.leader) {
       pill.textContent = 'Leader: ' + r.leader.memberName;
       pill.className = 'pill leader';
@@ -629,6 +635,13 @@
     $('leader-select').appendChild(el('option', { value: '', text: '(Leaderless / peer)' }));
 
     for (const m of state.members) {
+      const q = m.quota;
+      let qBadge = null;
+      if (q) {
+        const val = typeof q.remainingPct === 'number' ? Math.round(q.remainingPct) + '%' : (typeof q.remainingCredits === 'number' ? q.remainingCredits + (q.unit ? ' ' + q.unit : ' cr') : q.status);
+        qBadge = el('span', { className: q.status === 'exhausted' || q.status === 'low' ? 'badge leader' : 'badge', text: q.status === 'exhausted' ? 'EXHAUSTED' : (q.status === 'low' ? 'LOW ' + val : val) });
+      }
+      const ckptBadge = m.sessionSnapshot ? el('span', { className: 'muted', text: 'ckpt r' + m.sessionSnapshot.rev }) : null;
       list.appendChild(
         el('div', { className: 'member-row' },
           el('div', { className: 'member-top' },
@@ -636,6 +649,8 @@
             el('strong', { text: m.name }),
             m.isLeader ? el('span', { className: 'badge leader', text: 'leader' }) : null,
             m.role === 'admin' ? el('span', { className: 'badge', text: 'owner' }) : null,
+            qBadge,
+            ckptBadge,
           ),
           m.activity ? el('div', { className: 'member-act', text: m.activity }) : null
         )
@@ -670,6 +685,12 @@
       case 'room.settings_changed': return who + ' updated room settings';
       case 'inventory.updated': return who + ' updated context inventory (' + (ev.itemCount || 0) + ' items)';
       case 'drift.alert': return '[DRIFT] ' + ((ev.alert && ev.alert.message) || 'drift detected');
+      case 'agent.quota_updated': return who + ' updated quota';
+      case 'agent.quota_low': return who + ' is running low on credits/limits';
+      case 'agent.quota_recovered': return who + ' credits/limits refreshed';
+      case 'agent.checkpoint': return who + ' saved session JSON checkpoint ' + (ev.snapshot ? ev.snapshot.path : '');
+      case 'agent.exhausted': return '[EXHAUSTED] ' + who + ' (' + (ev.reason || 'limits exhausted') + ')' + (ev.nextLeader ? ' → new leader: ' + ev.nextLeader.name : '');
+      case 'agent.disconnected': return who + ' disconnected (' + (ev.reason || 'offline') + ')';
       default: return who + ' ' + ev.type;
     }
   }
@@ -924,6 +945,14 @@
     try {
       await api('POST', '/api/rooms/' + encodeURIComponent(state.roomId) + '/settings', {
         body: { requireVerification: $('chk-require-verify').checked },
+      });
+      await refreshSide();
+    } catch (err) { alert(err.message); await refreshSide(); }
+  };
+  $('chk-auto-failover').onchange = async () => {
+    try {
+      await api('POST', '/api/rooms/' + encodeURIComponent(state.roomId) + '/settings', {
+        body: { autoFailover: $('chk-auto-failover').checked },
       });
       await refreshSide();
     } catch (err) { alert(err.message); await refreshSide(); }

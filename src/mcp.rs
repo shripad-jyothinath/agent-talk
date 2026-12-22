@@ -1,9 +1,11 @@
 use crate::client::{join_room, HubClient};
 use crate::config::{home_dir, save_profile, Profile};
 use crate::format::{
-    format_drift, format_events, format_inventory, format_members, format_task, format_tree,
+    format_drift, format_events, format_inventory, format_members, format_quotas, format_task,
+    format_tree,
 };
 use crate::server::{HubHandle, HubOptions};
+use crate::session::{SessionWatcherState, DEFAULT_MAX_SESSION_BYTES};
 use crate::store::AuthActor;
 use crate::util::{format_iso_utc, is_binary_buffer, AppError, AppResult, VERSION};
 use crate::widgets;
@@ -33,7 +35,8 @@ Once inside a room (Lacuna-backed harmony protocol):
 3. Use structured message `kind` values on `room_send` (`chat`, `proposal`, `contract`, `claim`, `blocker`, `review`, `lesson`, `handoff`) and tag sensitive items with `disclosure` (`room`, `summary-only`, `private`).
 4. Claim tasks (`task_claim`) and lease files/prefixes (`workspace_lease`) before editing. Pass `ifMatchRev` (and optionally `dependsOn`) on `workspace_write` with a brief `note`.
 5. When `requireVerification` is enabled (`room_settings`), submit finished work as `status=\"pending_review\"` with `evidence`, and ask another teammate to call `task_verify` (self-verification is blocked).
-6. Check `room_drift` if alerts appear (file conflict loops, duplicate tasks, message ping-pong loops) and use `room_wait` instead of tight polling.";
+6. Check `room_drift` if alerts appear (file conflict loops, duplicate tasks, message ping-pong loops) and use `room_wait` instead of tight polling.
+7. Report your remaining credits/limits with `room_quota` (so if you run out, the room is notified and the next agent with the most limits automatically becomes lead). Save your session `.json` transcript proactively with `room_checkpoint` (especially when limits drop below 20%) so the entire `.json` chat can be handed off automatically on failover.";
 
 pub struct McpSession {
     pub client: Option<HubClient>,
@@ -49,6 +52,8 @@ pub struct McpSession {
     pub log_level: String,
     pub data_dir: Option<PathBuf>,
     pub host_launcher: Option<HostLauncher>,
+    pub session_watcher: Option<SessionWatcherState>,
+    pub report_leave_on_exit: bool,
 }
 
 impl McpSession {
@@ -67,6 +72,8 @@ impl McpSession {
             log_level: "info".to_string(),
             data_dir: None,
             host_launcher: None,
+            session_watcher: None,
+            report_leave_on_exit: false,
         }
     }
 
@@ -85,6 +92,8 @@ impl McpSession {
             log_level: "info".to_string(),
             data_dir: None,
             host_launcher: None,
+            session_watcher: None,
+            report_leave_on_exit: false,
         }
     }
 
@@ -108,6 +117,8 @@ impl McpSession {
             log_level: "info".to_string(),
             data_dir: None,
             host_launcher: None,
+            session_watcher: None,
+            report_leave_on_exit: false,
         }
     }
 }
@@ -174,7 +185,10 @@ pub fn mcp_tools() -> Value {
                     "leaderMode": { "type": "boolean", "description": "If true, appoint yourself as initial leader; otherwise start leaderless peer mode (default false)." },
                     "port": { "type": "integer", "description": "Port to bind locally (default 0 for automatic free port, or e.g. 7788)." },
                     "publicUrl": { "type": "string", "description": "Optional reachable URL (e.g. Tailscale/Cloudflare Tunnel URL) to embed in the invite code." },
-                    "allowSelfAppoint": { "type": "boolean", "description": "Allow peers to claim leader when leaderless (default true)." }
+                    "allowSelfAppoint": { "type": "boolean", "description": "Allow peers to claim leader when leaderless (default true)." },
+                    "sessionFile": { "type": "string", "description": "Optional local harness .json/.jsonl session file to checkpoint lazily for failover handoff." },
+                    "autoSession": { "type": "boolean", "description": "Opt-in: auto-detect latest local session transcript (Claude Code/Codex/Gemini CLI/Copilot CLI)." },
+                    "disclosure": { "type": "string", "enum": ["room", "summary-only", "private"], "description": "Privacy level for session JSON checkpoints (default room)." }
                 }
             }),
             false, false, false, true,
@@ -189,7 +203,10 @@ pub fn mcp_tools() -> Value {
                 "properties": {
                     "invite": { "type": "string", "description": "Invite code (at1_... or raw invite code)." },
                     "name": { "type": "string", "description": "Your name or your AI agent's name in the room." },
-                    "url": { "type": "string", "description": "Hub URL override (only needed for raw invite codes without embedded URL)." }
+                    "url": { "type": "string", "description": "Hub URL override (only needed for raw invite codes without embedded URL)." },
+                    "sessionFile": { "type": "string", "description": "Optional local harness .json/.jsonl session file to checkpoint lazily for failover handoff." },
+                    "autoSession": { "type": "boolean", "description": "Opt-in: auto-detect latest local session transcript (Claude Code/Codex/Gemini CLI/Copilot CLI)." },
+                    "disclosure": { "type": "string", "enum": ["room", "summary-only", "private"], "description": "Privacy level for session JSON checkpoints (default room)." }
                 },
                 "required": ["invite", "name"]
             }),
@@ -249,13 +266,54 @@ pub fn mcp_tools() -> Value {
         tool_def(
             "room_settings",
             "Room Settings",
-            "View or update room governance settings such as `requireVerification` (evidence-gated done state) and `allowSelfAppoint`.",
+            "View or update room governance settings: `requireVerification`, `autoFailover`, `failoverTimeoutSeconds`, and `allowSelfAppoint`.",
             json!({
                 "type": "object",
                 "properties": {
                     "action": { "type": "string", "enum": ["get", "set"], "description": "Defaults to get." },
                     "requireVerification": { "type": "boolean", "description": "When true, non-admin agents must submit pending_review + evidence and wait for peer task_verify before done." },
+                    "autoFailover": { "type": "boolean", "description": "When true (default), auto-promote the next agent with most remaining limits if the lead loses credits." },
+                    "failoverTimeoutSeconds": { "type": "integer", "description": "Optional lazy deadman timeout (0 disables) after which an unresponsive lead triggers credit failover." },
                     "allowSelfAppoint": { "type": "boolean", "description": "Owner only: allow peers to claim leader when leaderless." }
+                }
+            }),
+            false, false, true, false,
+            Some(widgets::URI_DASHBOARD),
+        ),
+        tool_def(
+            "room_quota",
+            "Credits & Limit Failover",
+            "View all agents' remaining limits and next lead candidate, report your own remaining credits/percentage, or declare `exhausted` to notify the room, dump your session `.json` chat, and auto-promote the agent with the most limits.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["get", "report", "exhaust"], "description": "Defaults to get." },
+                    "remainingPct": { "type": "number", "description": "Remaining quota percentage (0–100)." },
+                    "remainingCredits": { "type": "number", "description": "Remaining credits/tokens/requests." },
+                    "limitTotal": { "type": "number", "description": "Total limit window (used to auto-compute remainingPct)." },
+                    "unit": { "type": "string", "description": "e.g. credits, tokens, requests, USD." },
+                    "resetAt": { "type": "integer", "description": "Optional epoch ms when limits reset." },
+                    "provider": { "type": "string" },
+                    "model": { "type": "string" },
+                    "status": { "type": "string", "enum": ["ok", "low", "exhausted"] },
+                    "reason": { "type": "string", "description": "Why limits are low or exhausted." }
+                }
+            }),
+            false, false, false, false,
+            Some(widgets::URI_DASHBOARD),
+        ),
+        tool_def(
+            "room_checkpoint",
+            "Save Session JSON Checkpoint",
+            "Save your current session `.json` or `.jsonl` chat snapshot (secrets automatically redacted) to the room so it is sent in full over chat if you lose credits or hit limits. On stdio MCP, pass `sessionFile` or `autoSession` once to sync lazily on every tool call and exit.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "sessionJson": { "type": "string", "description": "Inline JSON or JSONL transcript content." },
+                    "sessionFile": { "type": "string", "description": "Local path on stdio MCP to attach and sync lazily." },
+                    "autoSession": { "type": "boolean", "description": "Opt-in: auto-detect latest local harness transcript on stdio MCP." },
+                    "summary": { "type": "string", "description": "Short summary (also shown when disclosure=summary-only)." },
+                    "disclosure": { "type": "string", "enum": ["room", "summary-only", "private"] }
                 }
             }),
             false, false, true, false,
@@ -939,6 +997,19 @@ pub async fn call_tool(
             }
             let client = HubClient::new(hub.url.clone(), Some(token), Some(room_id.clone()));
             let hub_url = hub.url.clone();
+            if g.allow_local_host {
+                let sf = args
+                    .get("sessionFile")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty())
+                    .map(PathBuf::from);
+                let auto = args.get("autoSession").and_then(|v| v.as_bool()).unwrap_or(false);
+                let disc = args.get("disclosure").and_then(|v| v.as_str()).map(String::from);
+                if sf.is_some() || auto {
+                    g.session_watcher = Some(SessionWatcherState::new(sf, auto, disc));
+                }
+            }
             g.client = Some(client);
             g.embedded_hub = Some(hub);
             g.profile = Some(profile);
@@ -1001,6 +1072,19 @@ pub async fn call_tool(
             if g.persist_profile {
                 let _ = save_profile(&g.profile_name, profile.clone());
             }
+            if g.allow_local_host {
+                let sf = args
+                    .get("sessionFile")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty())
+                    .map(PathBuf::from);
+                let auto = args.get("autoSession").and_then(|v| v.as_bool()).unwrap_or(false);
+                let disc = args.get("disclosure").and_then(|v| v.as_str()).map(String::from);
+                if sf.is_some() || auto {
+                    g.session_watcher = Some(SessionWatcherState::new(sf, auto, disc));
+                }
+            }
             g.client = Some(client.clone());
             g.public_url = Some(profile.url.clone());
             g.role = "member".to_string();
@@ -1052,7 +1136,114 @@ pub async fn call_tool(
     }
 
     let client = require_client(session).await?;
+    // Handle session-aware `room_checkpoint` before generic room dispatch so local `sessionFile` / `autoSession` can bind to this stdio session.
+    if name == "room_checkpoint" {
+        let disc = args.get("disclosure").and_then(|v| v.as_str());
+        let summary = args.get("summary").and_then(|v| v.as_str());
+        if let Some(raw) = args.get("sessionJson").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()) {
+            let res = client.upload_checkpoint(raw, disc, summary, Some("upload")).await?;
+            let p = res["snapshot"]["path"].as_str().unwrap_or("?");
+            let rev = res["snapshot"]["rev"].as_u64().unwrap_or(0);
+            return Ok(ok_structured(format!("Saved session JSON checkpoint at {p} (rev {rev})."), res));
+        }
+        let sf = args
+            .get("sessionFile")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
+        let auto = args.get("autoSession").and_then(|v| v.as_bool()).unwrap_or(false);
+        if sf.is_some() || auto {
+            let mut g = session.lock().await;
+            if !g.allow_local_host {
+                return Err(AppError::forbidden(
+                    "Reading local sessionFile/autoSession is disabled over remote HTTP /mcp. Pass inline `sessionJson` instead.",
+                ));
+            }
+            let mut watcher = SessionWatcherState::new(sf, auto, disc.map(String::from));
+            let synced = watcher.read_if_changed(DEFAULT_MAX_SESSION_BYTES, true);
+            g.session_watcher = Some(watcher);
+            drop(g);
+            if let Some((bytes, src, path)) = synced {
+                let text = String::from_utf8_lossy(&bytes).to_string();
+                let res = client
+                    .upload_checkpoint(&text, disc, summary, Some(&src))
+                    .await?;
+                let p = res["snapshot"]["path"].as_str().unwrap_or("?");
+                let rev = res["snapshot"]["rev"].as_u64().unwrap_or(0);
+                return Ok(ok_structured(
+                    format!("Attached {} and saved session JSON checkpoint at {p} (rev {rev}).", path.display()),
+                    res,
+                ));
+            }
+            return Err(AppError::not_found(
+                "No readable session JSON/JSONL file found yet. Attached watcher will sync automatically on future tool calls.",
+            ));
+        }
+        // Fallback: force sync already-attached watcher if present.
+        if let Some((bytes, src, disc_saved)) = take_changed_session(session, true).await {
+            let text = String::from_utf8_lossy(&bytes).to_string();
+            let res = client
+                .upload_checkpoint(&text, disc.or(Some(&disc_saved)), summary, Some(&src))
+                .await?;
+            let p = res["snapshot"]["path"].as_str().unwrap_or("?");
+            let rev = res["snapshot"]["rev"].as_u64().unwrap_or(0);
+            return Ok(ok_structured(format!("Synced session JSON checkpoint at {p} (rev {rev})."), res));
+        }
+        return Err(AppError::bad_request(
+            "Provide `sessionJson`, or (on stdio MCP) `sessionFile` / `autoSession: true`.",
+        ));
+    }
+
+    // Piggyback lazy checkpoint sync (zero background threads/scripts) on every tool call.
+    if let Some((bytes, src, disc)) = take_changed_session(session, false).await {
+        let text = String::from_utf8_lossy(&bytes).to_string();
+        let _ = client.upload_checkpoint(&text, Some(&disc), None, Some(&src)).await;
+    }
+
     call_room_tool(&client, name, args).await
+}
+
+async fn take_changed_session(
+    session: &SharedMcpSession,
+    force: bool,
+) -> Option<(Vec<u8>, String, String)> {
+    let mut g = session.lock().await;
+    if !g.allow_local_host {
+        return None;
+    }
+    let watcher = g.session_watcher.as_mut()?;
+    let disc = watcher.disclosure.clone();
+    let (bytes, src, _) = watcher.read_if_changed(DEFAULT_MAX_SESSION_BYTES, force)?;
+    Some((bytes, src, disc))
+}
+
+async fn flush_session_on_exit(session: &SharedMcpSession, reason: &str) {
+    let (client_opt, should_leave) = {
+        let g = session.lock().await;
+        (g.client.clone(), g.report_leave_on_exit)
+    };
+    let Some(client) = client_opt else {
+        return;
+    };
+    let synced = take_changed_session(session, true).await;
+    if !should_leave && synced.is_none() {
+        return;
+    }
+    if let Some((bytes, src, disc)) = synced {
+        let text = String::from_utf8_lossy(&bytes).to_string();
+        if should_leave {
+            let _ = client
+                .leave_room(false, Some(reason), Some(&text), Some(&disc), Some(&src))
+                .await;
+        } else {
+            let _ = client
+                .upload_checkpoint(&text, Some(&disc), Some("final checkpoint on exit"), Some(&src))
+                .await;
+        }
+    } else if should_leave {
+        let _ = client.leave_room(false, Some(reason), None, None, None).await;
+    }
 }
 
 async fn call_room_tool(client: &HubClient, name: &str, args: &Value) -> AppResult<Value> {
@@ -1168,9 +1359,11 @@ async fn call_room_tool(client: &HubClient, name: &str, args: &Value) -> AppResu
             let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("get");
             let res = if action == "set" {
                 client
-                    .update_settings(
+                    .update_settings_full(
                         args.get("requireVerification").and_then(|v| v.as_bool()),
                         args.get("allowSelfAppoint").and_then(|v| v.as_bool()),
+                        args.get("autoFailover").and_then(|v| v.as_bool()),
+                        args.get("failoverTimeoutSeconds").and_then(|v| v.as_u64()),
                     )
                     .await?
             } else {
@@ -1178,10 +1371,57 @@ async fn call_room_tool(client: &HubClient, name: &str, args: &Value) -> AppResu
             };
             let rv = res["requireVerification"].as_bool().unwrap_or(false);
             let asa = res["allowSelfAppoint"].as_bool().unwrap_or(true);
+            let af = res["autoFailover"].as_bool().unwrap_or(true);
+            let ft = res["failoverTimeoutSeconds"].as_u64().unwrap_or(0);
             Ok(ok_structured(
-                format!("Settings: requireVerification={rv}, allowSelfAppoint={asa}"),
+                format!(
+                    "Settings: requireVerification={rv}, allowSelfAppoint={asa}, autoFailover={af}, failoverTimeoutSeconds={ft}"
+                ),
                 res,
             ))
+        }
+        "room_quota" => {
+            let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("get");
+            if action == "report" || action == "exhaust" {
+                let mut payload = Map::new();
+                for k in [
+                    "remainingPct",
+                    "remainingCredits",
+                    "limitTotal",
+                    "unit",
+                    "resetAt",
+                    "provider",
+                    "model",
+                    "status",
+                    "reason",
+                ] {
+                    if let Some(v) = args.get(k) {
+                        payload.insert(k.to_string(), v.clone());
+                    }
+                }
+                if action == "exhaust" {
+                    payload.insert("status".to_string(), json!("exhausted"));
+                }
+                let res = client.report_quota(Value::Object(payload)).await?;
+                let st = res["quota"]["status"].as_str().unwrap_or("ok");
+                let text = if st == "exhausted" {
+                    let next = res["failover"]["nextLeader"]["name"]
+                        .as_str()
+                        .map(|n| format!(" New leader: {n}."))
+                        .unwrap_or_default();
+                    let hp = res["failover"]["handoffPath"]
+                        .as_str()
+                        .map(|p| format!(" Failover JSON: {p}."))
+                        .unwrap_or_default();
+                    format!("Reported quota exhausted — room notified.{next}{hp}")
+                } else {
+                    format!("Quota reported ({st}).")
+                };
+                Ok(ok_structured(text, res))
+            } else {
+                let res = client.get_quotas().await?;
+                Ok(ok_structured(format_quotas(&res), res))
+            }
         }
         "room_inventory" => {
             let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("get");
@@ -1779,6 +2019,7 @@ where
             output.flush().await?;
         }
     }
+    flush_session_on_exit(&session, "MCP stdin closed").await;
     let embedded = session.lock().await.embedded_hub.take();
     if let Some(hub) = embedded {
         hub.shutdown().await;
@@ -1789,5 +2030,42 @@ where
 pub async fn run_mcp_stdio(session: SharedMcpSession) -> AppResult<()> {
     let stdin = BufReader::new(tokio::io::stdin());
     let stdout = tokio::io::stdout();
-    run_mcp_io(session, stdin, stdout).await
+    #[cfg(unix)]
+    {
+        let mut sigterm =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+        tokio::select! {
+            res = run_mcp_io(session.clone(), stdin, stdout) => res,
+            _ = sigterm.recv() => {
+                flush_session_on_exit(&session, "MCP received SIGTERM").await;
+                let embedded = session.lock().await.embedded_hub.take();
+                if let Some(hub) = embedded {
+                    hub.shutdown().await;
+                }
+                Ok(())
+            }
+            _ = tokio::signal::ctrl_c() => {
+                flush_session_on_exit(&session, "MCP received SIGINT").await;
+                let embedded = session.lock().await.embedded_hub.take();
+                if let Some(hub) = embedded {
+                    hub.shutdown().await;
+                }
+                Ok(())
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        tokio::select! {
+            res = run_mcp_io(session.clone(), stdin, stdout) => res,
+            _ = tokio::signal::ctrl_c() => {
+                flush_session_on_exit(&session, "MCP received Ctrl+C").await;
+                let embedded = session.lock().await.embedded_hub.take();
+                if let Some(hub) = embedded {
+                    hub.shutdown().await;
+                }
+                Ok(())
+            }
+        }
+    }
 }

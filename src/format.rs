@@ -320,6 +320,42 @@ pub fn format_event(ev: &Value) -> String {
                 .unwrap_or("drift detected");
             format!("{head} [DRIFT:{kind}] {msg}")
         }
+        "agent.quota_updated" | "agent.quota_low" | "agent.quota_recovered" => {
+            let q = ev.get("quota").unwrap_or(&Value::Null);
+            let status = q.get("status").and_then(|v| v.as_str()).unwrap_or("ok");
+            let pct = q
+                .get("remainingPct")
+                .and_then(|v| v.as_f64())
+                .map(|p| format!("{p:.1}%"))
+                .or_else(|| {
+                    q.get("remainingCredits")
+                        .and_then(|v| v.as_f64())
+                        .map(|c| format!("{c} cr"))
+                })
+                .unwrap_or_else(|| status.to_string());
+            format!("{head} {who} quota [{status}]: {pct}")
+        }
+        "agent.checkpoint" => {
+            let snap = ev.get("snapshot").unwrap_or(&Value::Null);
+            let path = snap.get("path").and_then(|v| v.as_str()).unwrap_or("?");
+            let rev = snap.get("rev").and_then(|v| v.as_u64()).unwrap_or(0);
+            let sz = snap.get("size").and_then(|v| v.as_u64()).unwrap_or(0);
+            format!("{head} {who} saved session JSON checkpoint {path} (rev {rev}, {})", fmt_bytes(sz))
+        }
+        "agent.exhausted" => {
+            let reason = ev.get("reason").and_then(|v| v.as_str()).unwrap_or("limits exhausted");
+            let next = ev
+                .get("nextLeader")
+                .and_then(|l| l.get("name"))
+                .and_then(|v| v.as_str())
+                .map(|n| format!(" → new leader: {n}"))
+                .unwrap_or_default();
+            format!("{head} [EXHAUSTED] {who} ({reason}){next}")
+        }
+        "agent.disconnected" => {
+            let reason = ev.get("reason").and_then(|v| v.as_str()).unwrap_or("disconnected");
+            format!("{head} {who} disconnected ({reason})")
+        }
         "room.leader_changed" => {
             if let Some(name) = ev
                 .get("leader")
@@ -425,6 +461,39 @@ pub fn format_members(members: &[Value]) -> String {
             if m.get("isLeader").and_then(|v| v.as_bool()).unwrap_or(false) {
                 tags.push("leader");
             }
+            let quota_tag = m
+                .get("quota")
+                .filter(|v| !v.is_null())
+                .map(|q| {
+                    let st = q.get("status").and_then(|v| v.as_str()).unwrap_or("ok");
+                    let val = q
+                        .get("remainingPct")
+                        .and_then(|v| v.as_f64())
+                        .map(|p| format!("{p:.0}%"))
+                        .or_else(|| {
+                            q.get("remainingCredits")
+                                .and_then(|v| v.as_f64())
+                                .map(|c| {
+                                    let u = q.get("unit").and_then(|x| x.as_str()).unwrap_or("cr");
+                                    if u.is_empty() { format!("{c} cr") } else { format!("{c} {u}") }
+                                })
+                        })
+                        .unwrap_or_default();
+                    match (st, val.is_empty()) {
+                        ("exhausted", _) => " [EXHAUSTED]".to_string(),
+                        ("low", false) => format!(" [LOW: {val}]"),
+                        ("low", true) => " [LOW]".to_string(),
+                        (_, false) => format!(" [quota: {val}]"),
+                        _ => String::new(),
+                    }
+                })
+                .unwrap_or_default();
+            let ckpt_tag = m
+                .get("sessionSnapshot")
+                .filter(|v| !v.is_null())
+                .and_then(|s| s.get("rev").and_then(|v| v.as_u64()))
+                .map(|r| format!(" [ckpt r{r}]"))
+                .unwrap_or_default();
             let role = if tags.is_empty() {
                 String::new()
             } else {
@@ -442,7 +511,7 @@ pub fn format_members(members: &[Value]) -> String {
                 .filter(|s| !s.is_empty())
                 .map(|s| format!(" — {s}"))
                 .unwrap_or_default();
-            format!("{dot} {name}{role} ({status}){activity}")
+            format!("{dot} {name}{role}{quota_tag}{ckpt_tag} ({status}){activity}")
         })
         .collect::<Vec<_>>()
         .join("\n")
@@ -602,4 +671,32 @@ pub fn format_drift(drift: &Value) -> String {
         })
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+pub fn format_quotas(data: &Value) -> String {
+    let mut lines = Vec::new();
+    let auto = data.get("autoFailover").and_then(|v| v.as_bool()).unwrap_or(true);
+    let timeout = data
+        .get("failoverTimeoutSeconds")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let next = data
+        .get("nextLeaderCandidate")
+        .filter(|v| !v.is_null())
+        .and_then(|v| v.get("name"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("(none)");
+    lines.push(format!(
+        "Auto-failover: {auto} | Timeout: {}s | Next lead candidate: {next}",
+        timeout
+    ));
+    let members = data
+        .get("members")
+        .and_then(|v| v.as_array())
+        .map(|a| a.as_slice())
+        .unwrap_or(&[]);
+    if !members.is_empty() {
+        lines.push(format_members(members));
+    }
+    lines.join("\n")
 }

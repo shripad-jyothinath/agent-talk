@@ -626,12 +626,22 @@ const DASHBOARD_JS: &str = r#"
     $('d-members').textContent = '';
     for (const m of snapshot.members) {
       $('d-to').appendChild(AT.el('option', { value: m.name, text: 'DM: ' + m.name }));
+      const q = m.quota;
+      let qBadge = null;
+      if (q) {
+        const val = typeof q.remainingPct === 'number' ? Math.round(q.remainingPct) + '%' : (typeof q.remainingCredits === 'number' ? q.remainingCredits + (q.unit ? ' ' + q.unit : ' cr') : q.status);
+        const cls = q.status === 'exhausted' ? 'badge leader' : (q.status === 'low' ? 'badge leader' : 'badge');
+        qBadge = AT.el('span', { className: cls, text: q.status === 'exhausted' ? 'EXHAUSTED' : (q.status === 'low' ? 'LOW ' + val : val) });
+      }
+      const ckptBadge = m.sessionSnapshot ? AT.el('span', { className: 'muted mono', text: 'ckpt r' + m.sessionSnapshot.rev }) : null;
       $('d-members').appendChild(
         AT.el('div', { className: 'subcard' },
           AT.el('div', { className: 'row' },
             AT.el('span', { className: 'dot' + (m.online ? ' online' : '') }),
             AT.el('strong', { text: m.name }),
             m.isLeader ? AT.el('span', { className: 'badge leader', text: 'leader' }) : null,
+            qBadge,
+            ckptBadge,
             AT.el('span', { className: 'muted', text: m.online ? 'online' : 'offline' })
           ),
           m.activity ? AT.el('div', { className: 'muted', text: m.activity }) : null
@@ -662,7 +672,11 @@ const DASHBOARD_JS: &str = r#"
           )
         );
       } else {
-        const extra = ev.type === 'drift.alert' && ev.alert ? ' · ' + (ev.alert.message || ev.alert.kind) : '';
+        let extra = '';
+        if (ev.type === 'drift.alert' && ev.alert) extra = ' · ' + (ev.alert.message || ev.alert.kind);
+        else if (ev.type === 'agent.exhausted') extra = ' · ' + (ev.reason || 'limits exhausted') + (ev.nextLeader ? ' → leader: ' + ev.nextLeader.name : '');
+        else if (ev.type === 'agent.checkpoint' && ev.snapshot) extra = ' · ' + ev.snapshot.path + ' (r' + ev.snapshot.rev + ')';
+        else if (ev.type === 'agent.disconnected' && ev.reason) extra = ' · ' + ev.reason;
         feed.appendChild(AT.el('div', { className: 'msg sys', text: '#' + ev.seq + ' ' + who + ' · ' + ev.type + extra }));
       }
     }

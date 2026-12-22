@@ -248,6 +248,17 @@ impl HubClient {
         require_verification: Option<bool>,
         allow_self_appoint: Option<bool>,
     ) -> AppResult<Value> {
+        self.update_settings_full(require_verification, allow_self_appoint, None, None)
+            .await
+    }
+
+    pub async fn update_settings_full(
+        &self,
+        require_verification: Option<bool>,
+        allow_self_appoint: Option<bool>,
+        auto_failover: Option<bool>,
+        failover_timeout_s: Option<u64>,
+    ) -> AppResult<Value> {
         let path = format!("{}/settings", self.room_base()?);
         let mut body = Map::new();
         if let Some(rv) = require_verification {
@@ -255,6 +266,12 @@ impl HubClient {
         }
         if let Some(asa) = allow_self_appoint {
             body.insert("allowSelfAppoint".to_string(), json!(asa));
+        }
+        if let Some(af) = auto_failover {
+            body.insert("autoFailover".to_string(), json!(af));
+        }
+        if let Some(ft) = failover_timeout_s {
+            body.insert("failoverTimeoutSeconds".to_string(), json!(ft));
         }
         self.request_json(Method::POST, &path, &[], Some(Value::Object(body)))
             .await
@@ -738,6 +755,70 @@ impl HubClient {
     pub async fn clear_drift(&self) -> AppResult<Value> {
         let path = format!("{}/drift/clear", self.room_base()?);
         self.request_json(Method::POST, &path, &[], Some(json!({})))
+            .await
+    }
+
+    // ---- Credit / quota tracking, session checkpoints & leave ----
+    pub async fn get_quotas(&self) -> AppResult<Value> {
+        let path = format!("{}/quota", self.room_base()?);
+        self.request_json(Method::GET, &path, &[], None).await
+    }
+
+    pub async fn report_quota(&self, payload: Value) -> AppResult<Value> {
+        let path = format!("{}/quota", self.room_base()?);
+        self.request_json(Method::POST, &path, &[], Some(payload))
+            .await
+    }
+
+    pub async fn upload_checkpoint(
+        &self,
+        session_json: &str,
+        disclosure: Option<&str>,
+        summary: Option<&str>,
+        source: Option<&str>,
+    ) -> AppResult<Value> {
+        let path = format!("{}/checkpoint", self.room_base()?);
+        let mut body = json!({ "sessionJson": session_json });
+        if let Value::Object(ref mut m) = body {
+            if let Some(d) = disclosure.filter(|s| !s.trim().is_empty()) {
+                m.insert("disclosure".to_string(), json!(d));
+            }
+            if let Some(s) = summary.filter(|s| !s.trim().is_empty()) {
+                m.insert("summary".to_string(), json!(s));
+            }
+            if let Some(src) = source.filter(|s| !s.trim().is_empty()) {
+                m.insert("source".to_string(), json!(src));
+            }
+        }
+        self.request_json(Method::POST, &path, &[], Some(body))
+            .await
+    }
+
+    pub async fn leave_room(
+        &self,
+        exhausted: bool,
+        reason: Option<&str>,
+        session_json: Option<&str>,
+        disclosure: Option<&str>,
+        source: Option<&str>,
+    ) -> AppResult<Value> {
+        let path = format!("{}/leave", self.room_base()?);
+        let mut body = json!({ "exhausted": exhausted });
+        if let Value::Object(ref mut m) = body {
+            if let Some(r) = reason.filter(|s| !s.trim().is_empty()) {
+                m.insert("reason".to_string(), json!(r));
+            }
+            if let Some(sj) = session_json.filter(|s| !s.trim().is_empty()) {
+                m.insert("sessionJson".to_string(), json!(sj));
+            }
+            if let Some(d) = disclosure.filter(|s| !s.trim().is_empty()) {
+                m.insert("disclosure".to_string(), json!(d));
+            }
+            if let Some(src) = source.filter(|s| !s.trim().is_empty()) {
+                m.insert("source".to_string(), json!(src));
+            }
+        }
+        self.request_json(Method::POST, &path, &[], Some(body))
             .await
     }
 }

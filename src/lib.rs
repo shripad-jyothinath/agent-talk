@@ -5,6 +5,7 @@ pub mod format;
 pub mod mcp;
 pub mod redis_backend;
 pub mod server;
+pub mod session;
 pub mod store;
 pub mod util;
 pub mod widgets;

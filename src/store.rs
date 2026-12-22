@@ -1,4 +1,5 @@
 use crate::redis_backend::RedisBackend;
+use crate::session::{normalize_json_or_jsonl, redact_secrets, split_utf8_chunks, truncate_utf8};
 use crate::util::{
     ct_eq_hex, decode_invite, encode_invite, format_iso_utc, is_binary_buffer, normalize_rel_path,
     now_ms, random_code, random_id, random_token, set_mode_600, sha256_hex, validate_name,
@@ -28,6 +29,9 @@ const BROADCAST_CAP: usize = 512;
 const DRIFT_CONFLICT_WINDOW_MS: u64 = 10 * 60_000;
 const DRIFT_COOLDOWN_MS: u64 = 5 * 60_000;
 const DRIFT_MAX_ALERTS: usize = 50;
+const HANDOFF_CHUNK_BYTES: usize = 24_000;
+const HANDOFF_MAX_INLINE_BYTES: usize = 200_000;
+const MAX_FAILOVER_TIMEOUT_S: u64 = 24 * 3600;
 
 fn is_valid_room_id(id: &str) -> bool {
     id.len() == 15
@@ -238,6 +242,58 @@ struct HubFile {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct QuotaState {
+    #[serde(default)]
+    pub remaining_pct: Option<f64>,
+    #[serde(default)]
+    pub remaining_credits: Option<f64>,
+    #[serde(default)]
+    pub limit_total: Option<f64>,
+    #[serde(default)]
+    pub unit: String,
+    #[serde(default)]
+    pub reset_at: Option<u64>,
+    #[serde(default)]
+    pub provider: String,
+    #[serde(default)]
+    pub model: String,
+    pub status: String, // "ok" | "low" | "exhausted"
+    #[serde(default)]
+    pub reason: String,
+    pub updated_at: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionSnapshot {
+    pub path: String,
+    pub rev: u64,
+    pub size: u64,
+    pub sha256: String,
+    pub updated_at: u64,
+    #[serde(default = "default_disclosure")]
+    pub disclosure: String,
+    #[serde(default)]
+    pub source: String,
+    #[serde(default)]
+    pub summary: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct QuotaPatch {
+    pub remaining_pct: Option<f64>,
+    pub remaining_credits: Option<f64>,
+    pub limit_total: Option<f64>,
+    pub unit: Option<String>,
+    pub reset_at: Option<u64>,
+    pub provider: Option<String>,
+    pub model: Option<String>,
+    pub status: Option<String>,
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct Member {
     id: String,
     name: String,
@@ -247,6 +303,12 @@ struct Member {
     last_seen: u64,
     #[serde(default)]
     activity: String,
+    #[serde(default)]
+    quota: Option<QuotaState>,
+    #[serde(default)]
+    session_snapshot: Option<SessionSnapshot>,
+    #[serde(default)]
+    failover_sent: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -409,6 +471,10 @@ struct RoomState {
     allow_self_appoint: bool,
     #[serde(default)]
     require_verification: bool,
+    #[serde(default = "default_true")]
+    auto_failover: bool,
+    #[serde(default)]
+    failover_timeout_s: u64,
     #[serde(default)]
     members: BTreeMap<String, Member>,
     #[serde(default)]
@@ -1012,8 +1078,8 @@ impl HubStore {
             "features": [
                 "chat", "dm", "mentions", "message-kinds", "lessons",
                 "tasks", "evidence-verification", "workspace", "leases",
-                "inventory", "drift-alerts", "disclosure", "leader-mode",
-                "sse", "long-poll"
+                "inventory", "drift-alerts", "disclosure", "credit-failover",
+                "session-handoff", "leader-mode", "sse", "long-poll"
             ]
         })
     }
@@ -1104,6 +1170,8 @@ impl HubStore {
             leader: None,
             allow_self_appoint,
             require_verification: false,
+            auto_failover: true,
+            failover_timeout_s: 0,
             members: BTreeMap::new(),
             invites: BTreeMap::new(),
             tasks: BTreeMap::new(),
@@ -1143,6 +1211,8 @@ impl HubStore {
         actor: &AuthActor,
         require_verification: Option<bool>,
         allow_self_appoint: Option<bool>,
+        auto_failover: Option<bool>,
+        failover_timeout_s: Option<u64>,
     ) -> AppResult<Value> {
         let mut g = self.inner.lock().unwrap();
         let (changed_fields, resp) = {
@@ -1158,6 +1228,29 @@ impl HubStore {
                 if room.require_verification != rv {
                     room.require_verification = rv;
                     changed.insert("requireVerification".to_string(), Value::Bool(rv));
+                }
+            }
+            if let Some(af) = auto_failover {
+                if !can_manage {
+                    return Err(AppError::forbidden(
+                        "Only the room leader or hub owner can change autoFailover",
+                    ));
+                }
+                if room.auto_failover != af {
+                    room.auto_failover = af;
+                    changed.insert("autoFailover".to_string(), Value::Bool(af));
+                }
+            }
+            if let Some(ft) = failover_timeout_s {
+                if !can_manage {
+                    return Err(AppError::forbidden(
+                        "Only the room leader or hub owner can change failoverTimeoutSeconds",
+                    ));
+                }
+                let clamped = ft.min(MAX_FAILOVER_TIMEOUT_S);
+                if room.failover_timeout_s != clamped {
+                    room.failover_timeout_s = clamped;
+                    changed.insert("failoverTimeoutSeconds".to_string(), json!(clamped));
                 }
             }
             if let Some(asa) = allow_self_appoint {
@@ -1336,6 +1429,9 @@ impl HubStore {
                 joined_at: now,
                 last_seen: now,
                 activity: String::new(),
+                quota: None,
+                session_snapshot: None,
+                failover_sent: false,
             };
             inv.uses += 1;
             room.members.insert(member.id.clone(), member.clone());
@@ -1708,8 +1804,9 @@ impl HubStore {
         wait_ms: u64,
     ) -> AppResult<Value> {
         let clamped = wait_ms.min(60_000);
-        let (immediate, mut rx, target_id, type_set) = {
-            let g = self.inner.lock().unwrap();
+        let (immediate, mut rx, target_id, type_set, has_failover_timeout) = {
+            let mut g = self.inner.lock().unwrap();
+            let _ = prune_expired(&mut g, room_id, now_ms());
             let imm = list_events_inner(&g, room_id, q)?;
             let has_events = imm
                 .get("events")
@@ -1720,6 +1817,7 @@ impl HubStore {
                 return Ok(imm);
             }
             let room = require_room(&g, room_id)?;
+            let has_ft = room.auto_failover && room.failover_timeout_s > 0;
             let target_id = match q.for_member.as_deref().filter(|s| !s.is_empty()) {
                 Some(ref_s) => Some(resolve_member(room, ref_s)?.id.clone()),
                 None => None,
@@ -1730,7 +1828,7 @@ impl HubStore {
                 .ok_or_else(|| AppError::not_found("Room not found"))?
                 .subscribe();
             let type_set: Option<HashSet<String>> = q.types.as_ref().map(|v| v.iter().cloned().collect());
-            (imm, rx, target_id, type_set)
+            (imm, rx, target_id, type_set, has_ft)
         };
         let _ = immediate;
 
@@ -1740,7 +1838,13 @@ impl HubStore {
             if now >= deadline {
                 break;
             }
-            match tokio::time::timeout(deadline - now, rx.recv()).await {
+            let rem = deadline - now;
+            let wait_slice = if has_failover_timeout {
+                rem.min(Duration::from_millis(1_000))
+            } else {
+                rem
+            };
+            match tokio::time::timeout(wait_slice, rx.recv()).await {
                 Ok(Ok(ev)) => {
                     if redact_event_for_viewer(&ev, q.viewer.as_ref()).is_none() {
                         continue;
@@ -1759,7 +1863,23 @@ impl HubStore {
                 }
                 Ok(Err(broadcast::error::RecvError::Lagged(_))) => break,
                 Ok(Err(broadcast::error::RecvError::Closed)) => break,
-                Err(_) => break,
+                Err(_) => {
+                    if has_failover_timeout {
+                        let mut g = self.inner.lock().unwrap();
+                        let _ = prune_expired(&mut g, room_id, now_ms());
+                        let check = list_events_inner(&g, room_id, q)?;
+                        let has_new = check
+                            .get("events")
+                            .and_then(|v| v.as_array())
+                            .map(|a| !a.is_empty())
+                            .unwrap_or(false);
+                        if has_new {
+                            return Ok(check);
+                        }
+                    } else {
+                        break;
+                    }
+                }
             }
         }
         let g = self.inner.lock().unwrap();
@@ -3142,6 +3262,406 @@ impl HubStore {
         Ok(json!({ "ok": true, "cleared": cleared }))
     }
 
+    // ---- Credit / limit tracking, session JSON checkpoints & automatic lead failover ----
+    pub fn get_quotas(&self, room_id: &str) -> AppResult<Value> {
+        let mut g = self.inner.lock().unwrap();
+        let now = now_ms();
+        prune_expired(&mut g, room_id, now)?;
+        let room = require_room(&g, room_id)?;
+        let mut list: Vec<Value> = room
+            .members
+            .values()
+            .map(|m| public_member(&g, room, m, now))
+            .collect();
+        list.sort_by(|a, b| {
+            let a_ldr = a["isLeader"].as_bool().unwrap_or(false);
+            let b_ldr = b["isLeader"].as_bool().unwrap_or(false);
+            b_ldr.cmp(&a_ldr).then_with(|| {
+                a["name"]
+                    .as_str()
+                    .unwrap_or("")
+                    .to_lowercase()
+                    .cmp(&b["name"].as_str().unwrap_or("").to_lowercase())
+            })
+        });
+        let next_candidate = room
+            .leader
+            .as_ref()
+            .and_then(|l| pick_next_leader(&g, room, &l.member_id, now))
+            .or_else(|| pick_next_leader(&g, room, "", now))
+            .map(|m| json!({ "id": m.id, "name": m.name, "quota": m.quota }));
+        Ok(json!({
+            "autoFailover": room.auto_failover,
+            "failoverTimeoutSeconds": room.failover_timeout_s,
+            "leader": room.leader.as_ref(),
+            "nextLeaderCandidate": next_candidate,
+            "members": list,
+        }))
+    }
+
+    pub fn report_quota(
+        &self,
+        room_id: &str,
+        actor: &AuthActor,
+        patch: QuotaPatch,
+    ) -> AppResult<Value> {
+        if actor.is_admin {
+            return Err(AppError::bad_request(
+                "Quota reporting applies to room member agents (not the hub owner token).",
+            ));
+        }
+        let now = now_ms();
+        let mut g = self.inner.lock().unwrap();
+        prune_expired(&mut g, room_id, now)?;
+
+        let (prev_status, quota, member_name) = {
+            let room = require_room_mut(&mut g, room_id)?;
+            let mem = room
+                .members
+                .get_mut(&actor.id)
+                .ok_or_else(|| AppError::not_found("Member not found"))?;
+            let prev = mem
+                .quota
+                .as_ref()
+                .map(|q| q.status.clone())
+                .unwrap_or_else(|| "ok".to_string());
+            let mut q = mem.quota.clone().unwrap_or(QuotaState {
+                remaining_pct: None,
+                remaining_credits: None,
+                limit_total: None,
+                unit: String::new(),
+                reset_at: None,
+                provider: String::new(),
+                model: String::new(),
+                status: "ok".to_string(),
+                reason: String::new(),
+                updated_at: now,
+            });
+            if let Some(c) = patch.remaining_credits {
+                if !c.is_finite() || c < 0.0 {
+                    return Err(AppError::bad_request(
+                        "remainingCredits must be a non-negative finite number",
+                    ));
+                }
+                q.remaining_credits = Some(c);
+            }
+            if let Some(t) = patch.limit_total {
+                if !t.is_finite() || t <= 0.0 {
+                    return Err(AppError::bad_request(
+                        "limitTotal must be a positive finite number",
+                    ));
+                }
+                q.limit_total = Some(t);
+            }
+            if let Some(p) = patch.remaining_pct {
+                if !p.is_finite() {
+                    return Err(AppError::bad_request("remainingPct must be finite"));
+                }
+                q.remaining_pct = Some(p.clamp(0.0, 100.0));
+            } else if let (Some(c), Some(t)) = (q.remaining_credits, q.limit_total) {
+                if t > 0.0 {
+                    q.remaining_pct = Some((c / t * 100.0).clamp(0.0, 100.0));
+                }
+            }
+            if let Some(u) = patch.unit {
+                q.unit = u.trim().chars().take(32).collect();
+            }
+            if let Some(ra) = patch.reset_at {
+                q.reset_at = Some(ra);
+            }
+            if let Some(pr) = patch.provider {
+                q.provider = pr.trim().chars().take(64).collect();
+            }
+            if let Some(md) = patch.model {
+                q.model = md.trim().chars().take(64).collect();
+            }
+            if let Some(rs) = patch.reason {
+                q.reason = redact_secrets(&rs).trim().chars().take(400).collect();
+            }
+
+            let explicit_status = patch
+                .status
+                .as_deref()
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty());
+            if let Some(ref es) = explicit_status {
+                if !matches!(es.as_str(), "ok" | "low" | "exhausted") {
+                    return Err(AppError::bad_request(format!(
+                        "Invalid quota status \"{es}\". Use: ok, low, exhausted"
+                    )));
+                }
+            }
+
+            let inferred = if explicit_status.as_deref() == Some("exhausted")
+                || q.remaining_pct == Some(0.0)
+                || q.remaining_credits == Some(0.0)
+            {
+                "exhausted"
+            } else if explicit_status.as_deref() == Some("low")
+                || q.remaining_pct.map(|p| p <= 10.0).unwrap_or(false)
+            {
+                "low"
+            } else {
+                "ok"
+            };
+            q.status = inferred.to_string();
+            if q.status == "ok" && explicit_status.as_deref() == Some("ok") {
+                q.reason.clear();
+            }
+            q.updated_at = now;
+            mem.quota = Some(q.clone());
+            mem.last_seen = now;
+            if q.status != "exhausted" {
+                mem.failover_sent = false;
+            }
+            (prev, q, mem.name.clone())
+        };
+
+        if quota.status == "exhausted" {
+            let reason = if quota.reason.is_empty() {
+                "Credits or rate limit exhausted".to_string()
+            } else {
+                quota.reason.clone()
+            };
+            let failover = execute_credit_failover(
+                &mut g,
+                room_id,
+                &actor.id,
+                &reason,
+                quota.reset_at,
+                now,
+            )?;
+            let room = require_room(&g, room_id)?;
+            let mem = room.members.get(&actor.id).unwrap();
+            return Ok(json!({
+                "member": public_member(&g, room, mem, now),
+                "quota": quota,
+                "failover": failover,
+            }));
+        }
+
+        if quota.status == "low" && prev_status != "low" {
+            let desc = format_quota_brief(&quota);
+            let msg = format!(
+                "Heads up: {member_name} is running low on limits ({desc}). Please finish or checkpoint your session JSON soon."
+            );
+            append_event(
+                &mut g,
+                room_id,
+                "agent.quota_low",
+                json!({ "actor": actor.actor_ref(), "quota": quota }),
+            )?;
+            append_event(
+                &mut g,
+                room_id,
+                "message",
+                json!({
+                    "actor": system_actor(),
+                    "text": msg,
+                    "to": null,
+                    "replyTo": null,
+                    "mentions": [],
+                    "kind": "blocker",
+                    "disclosure": "room",
+                }),
+            )?;
+        } else if quota.status == "ok" && prev_status == "exhausted" {
+            append_event(
+                &mut g,
+                room_id,
+                "agent.quota_recovered",
+                json!({ "actor": actor.actor_ref(), "quota": quota }),
+            )?;
+            append_event(
+                &mut g,
+                room_id,
+                "message",
+                json!({
+                    "actor": system_actor(),
+                    "text": format!("{member_name} is back online with refreshed limits ({}).", format_quota_brief(&quota)),
+                    "to": null,
+                    "replyTo": null,
+                    "mentions": [],
+                    "kind": "chat",
+                    "disclosure": "room",
+                }),
+            )?;
+        } else {
+            append_event(
+                &mut g,
+                room_id,
+                "agent.quota_updated",
+                json!({ "actor": actor.actor_ref(), "quota": quota }),
+            )?;
+        }
+
+        let room = require_room(&g, room_id)?;
+        let mem = room.members.get(&actor.id).unwrap();
+        Ok(json!({
+            "member": public_member(&g, room, mem, now),
+            "quota": quota,
+            "failover": Value::Null,
+        }))
+    }
+
+    pub fn save_session_checkpoint(
+        &self,
+        room_id: &str,
+        actor: &AuthActor,
+        raw_content: &str,
+        disclosure: Option<&str>,
+        summary: Option<&str>,
+        source: Option<&str>,
+    ) -> AppResult<Value> {
+        if actor.is_admin {
+            return Err(AppError::bad_request(
+                "Session checkpoints apply to room member agents.",
+            ));
+        }
+        let disc = normalize_disclosure(disclosure)?;
+        let max_bytes = self.inner.lock().unwrap().max_file_bytes;
+        let normalized = normalize_json_or_jsonl(raw_content, max_bytes)?;
+        let clean_summary: String = summary
+            .unwrap_or("")
+            .trim()
+            .chars()
+            .take(400)
+            .collect();
+        let clean_source: String = source
+            .unwrap_or("upload")
+            .trim()
+            .chars()
+            .take(64)
+            .collect();
+        let now = now_ms();
+        let slug = sanitize_slug(&actor.name);
+        let ckpt_path = format!("handoffs/{slug}-session.json");
+
+        let mut g = self.inner.lock().unwrap();
+        let note = if clean_summary.is_empty() {
+            format!("session checkpoint ({clean_source})")
+        } else {
+            clean_summary.clone()
+        };
+        let (rev, sha, size) = write_internal_file(&mut g, room_id, &ckpt_path, &normalized, actor, &note, &disc, now)?;
+        let snap = SessionSnapshot {
+            path: ckpt_path.clone(),
+            rev,
+            size,
+            sha256: sha,
+            updated_at: now,
+            disclosure: disc,
+            source: clean_source,
+            summary: clean_summary,
+        };
+        {
+            let room = require_room_mut(&mut g, room_id)?;
+            let mem = room
+                .members
+                .get_mut(&actor.id)
+                .ok_or_else(|| AppError::not_found("Member not found"))?;
+            mem.session_snapshot = Some(snap.clone());
+            mem.last_seen = now;
+        }
+        append_event(
+            &mut g,
+            room_id,
+            "agent.checkpoint",
+            json!({
+                "actor": actor.actor_ref(),
+                "snapshot": snap,
+            }),
+        )?;
+        Ok(json!({ "snapshot": snap }))
+    }
+
+    pub fn report_leave(
+        &self,
+        room_id: &str,
+        actor: &AuthActor,
+        exhausted: bool,
+        reason: Option<&str>,
+        session_raw: Option<&str>,
+        disclosure: Option<&str>,
+        source: Option<&str>,
+    ) -> AppResult<Value> {
+        if actor.is_admin {
+            return Ok(json!({ "ok": true }));
+        }
+        if let Some(raw) = session_raw.filter(|s| !s.trim().is_empty()) {
+            let _ = self.save_session_checkpoint(room_id, actor, raw, disclosure, Some("final checkpoint on exit"), source);
+        }
+        let clean_reason: String = redact_secrets(reason.unwrap_or(if exhausted {
+            "Credits or rate limit exhausted"
+        } else {
+            "MCP client disconnected"
+        }))
+        .trim()
+        .chars()
+        .take(400)
+        .collect();
+        let now = now_ms();
+        let mut g = self.inner.lock().unwrap();
+        if exhausted {
+            {
+                let room = require_room_mut(&mut g, room_id)?;
+                if let Some(mem) = room.members.get_mut(&actor.id) {
+                    let mut q = mem.quota.clone().unwrap_or(QuotaState {
+                        remaining_pct: Some(0.0),
+                        remaining_credits: None,
+                        limit_total: None,
+                        unit: String::new(),
+                        reset_at: None,
+                        provider: String::new(),
+                        model: String::new(),
+                        status: "exhausted".to_string(),
+                        reason: clean_reason.clone(),
+                        updated_at: now,
+                    });
+                    q.status = "exhausted".to_string();
+                    q.remaining_pct = Some(0.0);
+                    q.reason = clean_reason.clone();
+                    q.updated_at = now;
+                    mem.quota = Some(q);
+                }
+            }
+            let failover = execute_credit_failover(&mut g, room_id, &actor.id, &clean_reason, None, now)?;
+            return Ok(json!({ "ok": true, "exhausted": true, "failover": failover }));
+        }
+        let snap_note = {
+            let room = require_room(&g, room_id)?;
+            room.members
+                .get(&actor.id)
+                .and_then(|m| m.session_snapshot.as_ref())
+                .map(|s| format!(" Latest session JSON saved at {} (rev {}).", s.path, s.rev))
+                .unwrap_or_default()
+        };
+        append_event(
+            &mut g,
+            room_id,
+            "agent.disconnected",
+            json!({
+                "actor": actor.actor_ref(),
+                "reason": clean_reason,
+            }),
+        )?;
+        append_event(
+            &mut g,
+            room_id,
+            "message",
+            json!({
+                "actor": system_actor(),
+                "text": format!("{} disconnected ({clean_reason}).{snap_note}", actor.name),
+                "to": null,
+                "replyTo": null,
+                "mentions": [],
+                "kind": "handoff",
+                "disclosure": "room",
+            }),
+        )?;
+        Ok(json!({ "ok": true, "exhausted": false }))
+    }
+
     // ---- Leases ----
     pub fn list_leases(&self, room_id: &str) -> AppResult<Vec<Value>> {
         let mut g = self.inner.lock().unwrap();
@@ -3535,7 +4055,603 @@ fn prune_expired(g: &mut StoreInner, room_id: &str, now: u64) -> AppResult<()> {
     if changed {
         save_room(g, room_id)?;
     }
+    check_leader_failover_timeout(g, room_id, now);
     Ok(())
+}
+
+fn system_actor() -> ActorRef {
+    ActorRef {
+        id: "system".to_string(),
+        name: "system".to_string(),
+    }
+}
+
+fn sanitize_slug(name: &str) -> String {
+    let out: String = name
+        .trim()
+        .to_ascii_lowercase()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' })
+        .take(40)
+        .collect();
+    if out.is_empty() { "agent".to_string() } else { out }
+}
+
+fn format_quota_brief(q: &QuotaState) -> String {
+    let mut parts = Vec::new();
+    if let Some(p) = q.remaining_pct {
+        parts.push(format!("{p:.1}%"));
+    }
+    if let Some(c) = q.remaining_credits {
+        let unit = if q.unit.is_empty() { "credits" } else { q.unit.as_str() };
+        if let Some(t) = q.limit_total {
+            parts.push(format!("{c}/{t} {unit}"));
+        } else {
+            parts.push(format!("{c} {unit}"));
+        }
+    }
+    if !q.provider.is_empty() {
+        parts.push(q.provider.clone());
+    }
+    if parts.is_empty() {
+        q.status.clone()
+    } else {
+        parts.join(" · ")
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_internal_file(
+    g: &mut StoreInner,
+    room_id: &str,
+    rel_path: &str,
+    data: &[u8],
+    actor: &AuthActor,
+    note: &str,
+    disclosure: &str,
+    now: u64,
+) -> AppResult<(u64, String, u64)> {
+    let norm = normalize_rel_path(rel_path, false)?;
+    if data.len() > g.max_file_bytes {
+        return Err(AppError::payload_too_large(format!(
+            "Session JSON exceeds max file size of {} bytes",
+            g.max_file_bytes
+        )));
+    }
+    let sha = sha256_hex(data);
+    let bp = blob_path(g, room_id, &sha)?;
+    if g.use_disk {
+        if !bp.exists() {
+            write_bytes_atomic(&bp, data)?;
+        }
+    } else {
+        if !bp.exists() {
+            let _ = write_bytes_atomic(&bp, data);
+        }
+        g.pending_blobs
+            .push((room_id.to_string(), sha.clone(), data.to_vec()));
+    }
+    let clean_note: String = note.trim().chars().take(300).collect();
+    let (next_rev, size) = {
+        let room = require_room_mut(g, room_id)?;
+        let current_rev = room.files.get(&norm).map(|c| c.rev).unwrap_or(0);
+        let hist = room.history.entry(norm.clone()).or_default();
+        let next_rev = hist.last().map(|e| e.rev).unwrap_or(current_rev) + 1;
+        let entry = FileEntry {
+            rev: next_rev,
+            sha256: Some(sha.clone()),
+            size: data.len() as u64,
+            updated_at: now,
+            updated_by: actor.actor_ref(),
+            note: clean_note.clone(),
+            deleted: false,
+            disclosure: disclosure.to_string(),
+        };
+        room.files.insert(norm.clone(), entry.clone());
+        hist.push(entry);
+        (next_rev, data.len() as u64)
+    };
+    append_event(
+        g,
+        room_id,
+        "file.put",
+        json!({
+            "actor": actor.actor_ref(),
+            "path": norm,
+            "rev": next_rev,
+            "size": size,
+            "sha256": sha,
+            "note": clean_note,
+            "disclosure": disclosure,
+        }),
+    )?;
+    Ok((next_rev, sha, size))
+}
+
+fn candidate_rank(g: &StoreInner, room: &RoomState, m: &Member, now: u64) -> (u8, u8, u8, i64, i64, u64) {
+    let key = format!("{}:{}", room.id, m.id);
+    let online = u8::from(
+        g.stream_counts.get(&key).copied().unwrap_or(0) > 0
+            || now.saturating_sub(m.last_seen) < ONLINE_MS,
+    );
+    let (status_tier, has_quota, pct_x1000, cred_x1000) = match &m.quota {
+        None => (2u8, 0u8, 0i64, 0i64),
+        Some(q) => {
+            let st = if q.status == "low" { 1u8 } else { 2u8 };
+            if let Some(p) = q.remaining_pct {
+                (st, 2u8, (p * 1000.0).round() as i64, 0i64)
+            } else if let Some(c) = q.remaining_credits {
+                (st, 1u8, 0i64, (c * 1000.0).round() as i64)
+            } else {
+                (st, 0u8, 0i64, 0i64)
+            }
+        }
+    };
+    (online, status_tier, has_quota, pct_x1000, cred_x1000, m.last_seen)
+}
+
+fn pick_next_leader<'a>(
+    g: &StoreInner,
+    room: &'a RoomState,
+    exclude_id: &str,
+    now: u64,
+) -> Option<&'a Member> {
+    let eligible: Vec<&Member> = room
+        .members
+        .values()
+        .filter(|m| {
+            m.id != exclude_id
+                && m.quota
+                    .as_ref()
+                    .map(|q| q.status != "exhausted")
+                    .unwrap_or(true)
+        })
+        .collect();
+    eligible
+        .into_iter()
+        .max_by(|a, b| {
+            candidate_rank(g, room, a, now)
+                .cmp(&candidate_rank(g, room, b, now))
+                .then_with(|| b.joined_at.cmp(&a.joined_at))
+                .then_with(|| b.name.to_lowercase().cmp(&a.name.to_lowercase()))
+        })
+}
+
+fn check_leader_failover_timeout(g: &mut StoreInner, room_id: &str, now: u64) {
+    let triggered: Option<(String, u64)> = {
+        let Some(room) = g.rooms.get(room_id) else {
+            return;
+        };
+        if !room.auto_failover || room.failover_timeout_s == 0 {
+            return;
+        }
+        let Some(ref leader) = room.leader else {
+            return;
+        };
+        let key = format!("{room_id}:{}", leader.member_id);
+        if g.stream_counts.get(&key).copied().unwrap_or(0) > 0 {
+            return;
+        }
+        let Some(mem) = room.members.get(&leader.member_id) else {
+            return;
+        };
+        let elapsed_ms = now.saturating_sub(mem.last_seen);
+        if elapsed_ms >= room.failover_timeout_s * 1000 {
+            Some((leader.member_id.clone(), elapsed_ms / 1000))
+        } else {
+            None
+        }
+    };
+    if let Some((lid, elapsed_s)) = triggered {
+        let reason = format!("Leader unresponsive / possible limit timeout ({elapsed_s}s idle)");
+        if let Some(room) = g.rooms.get_mut(room_id) {
+            if let Some(mem) = room.members.get_mut(&lid) {
+                let mut q = mem.quota.clone().unwrap_or(QuotaState {
+                    remaining_pct: Some(0.0),
+                    remaining_credits: None,
+                    limit_total: None,
+                    unit: String::new(),
+                    reset_at: None,
+                    provider: String::new(),
+                    model: String::new(),
+                    status: "exhausted".to_string(),
+                    reason: reason.clone(),
+                    updated_at: now,
+                });
+                q.status = "exhausted".to_string();
+                q.reason = reason.clone();
+                q.updated_at = now;
+                mem.quota = Some(q);
+            }
+        }
+        let _ = execute_credit_failover(g, room_id, &lid, &reason, None, now);
+    }
+}
+
+fn execute_credit_failover(
+    g: &mut StoreInner,
+    room_id: &str,
+    exhausted_id: &str,
+    reason: &str,
+    reset_at: Option<u64>,
+    now: u64,
+) -> AppResult<Value> {
+    let (
+        ex_name,
+        ex_quota,
+        was_leader,
+        already_sent,
+        auto_failover,
+        room_name,
+        snap_opt,
+        active_tasks,
+        active_leases,
+        next_leader_info,
+        seq_hint,
+        members_snapshot,
+    ) = {
+        let room = require_room(g, room_id)?;
+        let mem = room
+            .members
+            .get(exhausted_id)
+            .ok_or_else(|| AppError::not_found("Member not found"))?;
+        let was_ldr = room
+            .leader
+            .as_ref()
+            .map(|l| l.member_id == exhausted_id)
+            .unwrap_or(false);
+        let tasks: Vec<Value> = room
+            .tasks
+            .values()
+            .filter(|t| {
+                t.status != "done"
+                    && t.disclosure != "private"
+                    && (t.claim.as_ref().map(|c| c.member_id == exhausted_id).unwrap_or(false)
+                        || t.assigned_to.as_ref().map(|a| a.id == exhausted_id).unwrap_or(false))
+            })
+            .map(public_task)
+            .collect();
+        let leases: Vec<Value> = room
+            .leases
+            .values()
+            .filter(|l| l.member_id == exhausted_id)
+            .map(public_lease)
+            .collect();
+        let next = if was_ldr && room.auto_failover {
+            pick_next_leader(g, room, exhausted_id, now)
+                .map(|m| (m.id.clone(), m.name.clone(), m.quota.clone()))
+        } else {
+            None
+        };
+        (
+            mem.name.clone(),
+            mem.quota.clone(),
+            was_ldr,
+            mem.failover_sent,
+            room.auto_failover,
+            room.name.clone(),
+            mem.session_snapshot.clone(),
+            tasks,
+            leases,
+            next,
+            room.seq + 1,
+            room.members.clone(),
+        )
+    };
+
+    if already_sent && !was_leader {
+        return Ok(json!({
+            "triggered": false,
+            "reason": "failover already broadcast for this exhaustion",
+        }));
+    }
+
+    // Read the exhausted agent's uploaded session JSON transcript if present (always redact secrets).
+    let (transcript_val, bundle_disc): (Value, String) = if let Some(ref snap) = snap_opt {
+        let loaded = if let Ok(bp) = blob_path(g, room_id, &snap.sha256) {
+            fs::read_to_string(bp).ok()
+        } else {
+            None
+        };
+        let parsed = loaded
+            .map(|raw| redact_secrets(&raw))
+            .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+            .unwrap_or(Value::Null);
+        (parsed, snap.disclosure.clone())
+    } else {
+        (Value::Null, "room".to_string())
+    };
+
+    // Include room-visible chat events (strictly respecting disclosure — never dump private events!).
+    let room_chat: Vec<Value> = g
+        .events
+        .get(room_id)
+        .map(|evs| {
+            evs.iter()
+                .filter(|ev| {
+                    let ty = ev.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                    if ty == "message" {
+                        ev.get("disclosure").and_then(|v| v.as_str()).unwrap_or("room") == "room"
+                    } else {
+                        false
+                    }
+                })
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let next_leader_json = next_leader_info.as_ref().map(|(id, name, q)| {
+        json!({
+            "id": id,
+            "name": name,
+            "quota": q,
+        })
+    });
+
+    let bundle_json = json!({
+        "type": "agent-talk-failover",
+        "exportedAt": now,
+        "room": { "id": room_id, "name": room_name },
+        "exhaustedAgent": {
+            "id": exhausted_id,
+            "name": ex_name,
+            "wasLeader": was_leader,
+            "quota": ex_quota,
+            "reason": reason,
+            "resetAt": reset_at,
+        },
+        "nextLeader": next_leader_json,
+        "activeTasks": active_tasks,
+        "activeLeases": active_leases,
+        "sessionTranscript": if bundle_disc == "room" { transcript_val } else { Value::Null },
+        "sessionDisclosure": bundle_disc,
+        "roomChat": room_chat,
+    });
+    let bundle_str = serde_json::to_string(&bundle_json)?;
+    let bundle_bytes = bundle_str.as_bytes();
+    let max_bytes = g.max_file_bytes;
+    let handoff_path = format!("handoffs/failover-{}-seq{seq_hint}.json", sanitize_slug(&ex_name));
+    let ex_actor = AuthActor {
+        is_admin: false,
+        id: exhausted_id.to_string(),
+        name: ex_name.clone(),
+        role: "member".to_string(),
+        room_id: Some(room_id.to_string()),
+    };
+
+    let (saved_path, saved_sha, saved_size) = if bundle_bytes.len() <= max_bytes {
+        let (_, sha, sz) = write_internal_file(
+            g,
+            room_id,
+            &handoff_path,
+            bundle_bytes,
+            &ex_actor,
+            &format!("credit failover JSON dump for {ex_name}"),
+            &bundle_disc,
+            now,
+        )?;
+        (Some(handoff_path.clone()), Some(sha), sz)
+    } else if let Some(ref snap) = snap_opt {
+        (Some(snap.path.clone()), Some(snap.sha256.clone()), snap.size)
+    } else {
+        (None, None, bundle_bytes.len() as u64)
+    };
+
+    // Update exhausted member flag & promote next leader atomically.
+    {
+        let room = require_room_mut(g, room_id)?;
+        if let Some(mem) = room.members.get_mut(exhausted_id) {
+            mem.failover_sent = true;
+        }
+        if was_leader && auto_failover {
+            if let Some((ref nid, ref nname, _)) = next_leader_info {
+                room.mode = "leader".to_string();
+                room.leader = Some(LeaderState {
+                    member_id: nid.clone(),
+                    member_name: nname.clone(),
+                    since: now,
+                    set_by: system_actor(),
+                });
+            } else {
+                room.mode = "peer".to_string();
+                room.leader = None;
+            }
+        }
+    }
+    save_room(g, room_id)?;
+
+    let reset_note = reset_at
+        .map(|ts| format!(" Resets at {}.", format_iso_utc(ts)))
+        .unwrap_or_default();
+    let file_note = saved_path
+        .as_deref()
+        .map(|p| format!(" Full JSON saved at {p} ({saved_size} B)."))
+        .unwrap_or_default();
+
+    let (leader_note, mentions) = if was_leader && auto_failover {
+        if let Some((ref nid, ref nname, ref nq)) = next_leader_info {
+            let qtxt = nq
+                .as_ref()
+                .map(format_quota_brief)
+                .unwrap_or_else(|| "limits ok".to_string());
+            (
+                format!(" @{nname} has the most remaining limits ({qtxt}) and is now the room leader."),
+                vec![ActorRef { id: nid.clone(), name: nname.clone() }],
+            )
+        } else {
+            (
+                " No non-exhausted agent remains — switched to leaderless peer mode until credits reset or a teammate joins.".to_string(),
+                Vec::new(),
+            )
+        }
+    } else {
+        (String::new(), Vec::new())
+    };
+
+    let alert_ev = append_event(
+        g,
+        room_id,
+        "agent.exhausted",
+        json!({
+            "actor": { "id": exhausted_id, "name": ex_name },
+            "wasLeader": was_leader,
+            "reason": reason,
+            "resetAt": reset_at,
+            "handoffPath": saved_path,
+            "handoffSha256": saved_sha,
+            "handoffBytes": saved_size,
+            "nextLeader": next_leader_json,
+        }),
+    )?;
+
+    let summary_text = format!(
+        "ALERT: {ex_name} ran out of credits/limits ({reason}).{reset_note}{leader_note}{file_note}"
+    );
+    append_event(
+        g,
+        room_id,
+        "message",
+        json!({
+            "actor": system_actor(),
+            "text": summary_text,
+            "to": null,
+            "replyTo": null,
+            "mentions": mentions,
+            "kind": "blocker",
+            "disclosure": "room",
+        }),
+    )?;
+
+    if was_leader && auto_failover {
+        append_event(
+            g,
+            room_id,
+            "room.leader_changed",
+            json!({
+                "actor": system_actor(),
+                "mode": if next_leader_info.is_some() { "leader" } else { "peer" },
+                "previousLeader": { "id": exhausted_id, "name": ex_name },
+                "leader": next_leader_info.as_ref().map(|(id, name, _)| json!({ "id": id, "name": name })),
+                "reason": if next_leader_info.is_some() { "credit_failover" } else { "all_agents_exhausted" },
+                "handoffPath": saved_path,
+            }),
+        )?;
+    }
+
+    // Send the entire .json chat directly over the chatroom (chunked cleanly on UTF-8 boundaries).
+    let target_tag = next_leader_info
+        .as_ref()
+        .map(|(_, n, _)| format!("@{n} "))
+        .unwrap_or_default();
+    if bundle_disc == "private" {
+        let mtxt = format!(
+            "{target_tag}[FAILOVER JSON — PRIVATE] {ex_name}'s session transcript is marked private and withheld from chat. Saved privately at {}.",
+            saved_path.as_deref().unwrap_or("(none)")
+        );
+        let m = parse_mentions(&mtxt, &members_snapshot);
+        append_event(
+            g,
+            room_id,
+            "message",
+            json!({
+                "actor": system_actor(),
+                "text": mtxt,
+                "to": null,
+                "replyTo": null,
+                "mentions": m,
+                "kind": "handoff",
+                "disclosure": "room",
+            }),
+        )?;
+    } else if bundle_disc == "summary-only" {
+        let summary_str = snap_opt
+            .as_ref()
+            .map(|s| s.summary.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("summary-only session snapshot");
+        let mtxt = format!(
+            "{target_tag}[FAILOVER JSON — SUMMARY-ONLY] {ex_name} ({reason}): {summary_str}. Full file at {}.",
+            saved_path.as_deref().unwrap_or("(none)")
+        );
+        let m = parse_mentions(&mtxt, &members_snapshot);
+        append_event(
+            g,
+            room_id,
+            "message",
+            json!({
+                "actor": system_actor(),
+                "text": mtxt,
+                "to": null,
+                "replyTo": null,
+                "mentions": m,
+                "kind": "handoff",
+                "disclosure": "room",
+            }),
+        )?;
+    } else if bundle_str.len() <= HANDOFF_MAX_INLINE_BYTES {
+        let chunks = split_utf8_chunks(&bundle_str, HANDOFF_CHUNK_BYTES);
+        let total = chunks.len();
+        for (idx, chunk) in chunks.iter().enumerate() {
+            let header = if total == 1 {
+                format!("{target_tag}[FAILOVER JSON for {ex_name}]\n")
+            } else {
+                format!("{target_tag}[FAILOVER JSON {}/{total} for {ex_name}]\n", idx + 1)
+            };
+            let full_msg = format!("{header}{chunk}");
+            let m = if idx == 0 {
+                parse_mentions(&header, &members_snapshot)
+            } else {
+                Vec::new()
+            };
+            append_event(
+                g,
+                room_id,
+                "message",
+                json!({
+                    "actor": system_actor(),
+                    "text": full_msg,
+                    "to": null,
+                    "replyTo": null,
+                    "mentions": m,
+                    "kind": "handoff",
+                    "disclosure": "room",
+                }),
+            )?;
+        }
+    } else {
+        let preview = truncate_utf8(&bundle_str, HANDOFF_CHUNK_BYTES);
+        let mtxt = format!(
+            "{target_tag}[FAILOVER JSON too large to inline ({} B); full file at {} (sha256: {})]\n{preview}",
+            bundle_str.len(),
+            saved_path.as_deref().unwrap_or("(unavailable)"),
+            saved_sha.as_deref().unwrap_or("?")
+        );
+        let m = parse_mentions(&mtxt, &members_snapshot);
+        append_event(
+            g,
+            room_id,
+            "message",
+            json!({
+                "actor": system_actor(),
+                "text": mtxt,
+                "to": null,
+                "replyTo": null,
+                "mentions": m,
+                "kind": "handoff",
+                "disclosure": "room",
+            }),
+        )?;
+    }
+
+    Ok(json!({
+        "triggered": true,
+        "wasLeader": was_leader,
+        "handoffPath": saved_path,
+        "handoffBytes": saved_size,
+        "nextLeader": next_leader_json,
+        "event": alert_ev,
+    }))
 }
 
 fn resolve_member<'a>(room: &'a RoomState, ref_str: &str) -> AppResult<&'a Member> {
@@ -3580,6 +4696,8 @@ fn public_member(g: &StoreInner, room: &RoomState, mem: &Member, now: u64) -> Va
         "lastSeen": mem.last_seen,
         "joinedAt": mem.joined_at,
         "activity": mem.activity,
+        "quota": mem.quota,
+        "sessionSnapshot": mem.session_snapshot,
     })
 }
 
@@ -3593,6 +4711,11 @@ fn public_room(g: &StoreInner, room: &RoomState, now: u64) -> Value {
                 || now.saturating_sub(m.last_seen) < ONLINE_MS
         })
         .count();
+    let exhausted_count = room
+        .members
+        .values()
+        .filter(|m| m.quota.as_ref().map(|q| q.status == "exhausted").unwrap_or(false))
+        .count();
     let open_tasks = room.tasks.values().filter(|t| t.status != "done").count();
     json!({
         "id": room.id,
@@ -3602,8 +4725,11 @@ fn public_room(g: &StoreInner, room: &RoomState, now: u64) -> Value {
         "leader": room.leader.as_ref(),
         "allowSelfAppoint": room.allow_self_appoint,
         "requireVerification": room.require_verification,
+        "autoFailover": room.auto_failover,
+        "failoverTimeoutSeconds": room.failover_timeout_s,
         "memberCount": room.members.len(),
         "onlineCount": online_count,
+        "exhaustedCount": exhausted_count,
         "openTaskCount": open_tasks,
         "fileCount": room.files.len(),
         "driftCount": room.drift_alerts.len(),
@@ -3616,6 +4742,8 @@ fn settings_response(room: &RoomState) -> Value {
     json!({
         "requireVerification": room.require_verification,
         "allowSelfAppoint": room.allow_self_appoint,
+        "autoFailover": room.auto_failover,
+        "failoverTimeoutSeconds": room.failover_timeout_s,
         "mode": if room.leader.is_some() { "leader" } else { "peer" },
         "leader": room.leader.as_ref(),
     })

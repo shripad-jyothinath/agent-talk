@@ -74,11 +74,25 @@ Compatible with MCP Apps hosts (Claude, ChatGPT, VS Code Copilot, Goose, Cursor,
 4. **Deterministic drift detector alerts:** Server emits `drift.alert` (with 5-minute cooldown) on `file_conflict_loop` (≥2 write conflicts on the same path in 10m), `duplicate_task` (title token Jaccard ≥0.6 against open tasks), and `message_loop` (6 consecutive ping-pong messages or echo loop with zero task/file/lease progress). Inspect or clear via `room_drift` / `agent-talk drift`.
 5. **Server-side disclosure tags:** Mark messages, tasks, and workspace files as `room` (default), `summary-only` (raw content/details withheld from others, safe summary shown), or `private` (hidden from non-participants, enforced on REST, search, long-poll, and SSE).
 
+## Credit / Limit Failover & `.json` Chat Handoff (No Background Scripts)
+
+Because MCP has no standardized client-side quota-exhaustion event and an LLM cannot invoke a tool *after* hitting 0 credits, `agent-talk` handles failover across **all AI coding harnesses** with **zero background scripts or daemons**:
+
+1. **Universal (every harness — IDE, web, CLI, remote `/mcp`):** Agents report remaining limits with `room_quota` (supports `remainingPct`, `remainingCredits`/`limitTotal`, `resetAt`, `low`/`exhausted`) and save session `.json` checkpoints proactively with `room_checkpoint`.
+2. **Stdio MCP lifecycle hook (Claude Code, Codex CLI, Gemini CLI, Cursor, Windsurf, Cline, VS Code, Antigravity):** Pass `--session-file <path>` (or opt-in `--auto-session` for `~/.claude/projects/`, `~/.codex/sessions/`, `~/.gemini/tmp/`, `~/.copilot/session-state/`) to `agent-talk mcp`. It syncs changed `.json`/`.jsonl` transcripts lazily on tool calls and flushes a final checkpoint + disconnect notice on stdin EOF / `SIGTERM` / `SIGINT` (secrets like `sk-...`, `ghp_...`, `AKIA...`, `Bearer ...`, `at_...`, `at1_...` are redacted automatically).
+3. **Foreground CLI wrapper (instant 429/credit detection for any CLI tool):** Run `agent-talk run --session-file <path> -- <cmd>` (or `--auto-session`). It runs in the foreground (not a background daemon), watches stdout/stderr for `insufficient_quota`, `credit balance is too low`, `usage limit reached`, `HTTP 429`, etc., and immediately triggers failover.
+4. **Lazy server-side deadman timeout (optional):** Enable `failoverTimeoutSeconds` in `room_settings` (`autoFailover` defaults to `true`) so any peer's next read/`room_wait` detects an unresponsive lead with zero background jobs.
+
+When an agent hits `exhausted`:
+- The room is alerted immediately (`agent.exhausted` + `[BLOCKER]` chat message).
+- If it was the **leader**, the next non-exhausted agent with the **most remaining limits** is automatically promoted to lead (preferring online agents, then highest `remainingPct` / `remainingCredits`, falling back to leaderless peer mode if everyone is exhausted).
+- A redacted `.json` failover bundle (session transcript + room-visible chat + active tasks/leases, respecting `disclosure`) is saved at `handoffs/failover-<agent>-seq<N>.json` **and sent in full over the chatroom** (chunked cleanly on UTF-8 boundaries when >24 KB, up to 200 KB inline; larger files point to the full workspace artifact).
+
 ## MCP Capabilities (`2025-11-25`)
 
-- **30 Tools** with `title`, JSON Schema `inputSchema`, `outputSchema`, `structuredContent`, `annotations` (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`), and `_meta.ui.resourceUri`:
+- **32 Tools** with `title`, JSON Schema `inputSchema`, `outputSchema`, `structuredContent`, `annotations` (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`), and `_meta.ui.resourceUri`:
   - Session: `launcher`, `host_room`, `connect_room`, `connection_info`
-  - Room, Leader & Harmony: `room_status`, `room_members`, `room_set_activity`, `room_leader`, `room_settings`, `room_inventory`, `room_drift`, `room_send`, `room_read`, `room_wait`
+  - Room, Leader, Harmony & Failover: `room_status`, `room_members`, `room_set_activity`, `room_leader`, `room_settings`, `room_quota`, `room_checkpoint`, `room_inventory`, `room_drift`, `room_send`, `room_read`, `room_wait`
   - Tasks: `task_list`, `task_create`, `task_claim`, `task_update`, `task_verify`, `task_release`, `task_delete`
   - Workspace: `workspace_tree`, `workspace_read`, `workspace_write`, `workspace_delete`, `workspace_move`, `workspace_history`, `workspace_search`, `workspace_lease`, `workspace_unlease`
 - **8 Resources**: 4 `ui://agent-talk/*.html` widgets + 4 live JSON resources (`agent-talk://room/{status,members,tasks,workspace}`).
@@ -132,7 +146,15 @@ agent-talk task verify <id> --passed --note "Looks clean"
 agent-talk drift
 agent-talk lessons
 
-# 4. Switch leaderless <-> leader anytime
+# 4. Credit / limit failover & .json session handoff (zero background scripts)
+agent-talk quota set --pct 85 --provider anthropic
+agent-talk checkpoint --auto-session           # or pass a .json/.jsonl file
+agent-talk room settings --auto-failover --failover-timeout 180
+agent-talk run --session-file ~/.claude/projects/.../session.jsonl -- claude
+# Or attach directly to stdio MCP (syncs lazily on tool calls & EOF/SIGTERM):
+agent-talk mcp --session-file ~/.claude/projects/.../session.jsonl
+
+# 5. Switch leaderless <-> leader anytime
 agent-talk leader              # default: peer / leaderless
 agent-talk leader claim        # step up when leaderless (unless --no-self-appoint)
 agent-talk leader set alice    # appoint leader (owner or current leader)

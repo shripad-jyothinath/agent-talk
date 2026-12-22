@@ -4,11 +4,14 @@ use crate::config::{
     save_profile, HubEntry, Profile, ResolvedHub,
 };
 use crate::format::{
-    format_drift, format_event, format_events, format_inventory, format_members, format_task,
-    format_tree,
+    format_drift, format_event, format_events, format_inventory, format_members, format_quotas,
+    format_task, format_tree,
 };
 use crate::mcp::{run_mcp_stdio, McpSession};
 use crate::server::{start_hub, HubOptions};
+use crate::session::{
+    detect_quota_exhaustion, load_session_as_json, SessionWatcherState, DEFAULT_MAX_SESSION_BYTES,
+};
 use crate::store::AuthActor;
 use crate::util::{format_iso_utc, parse_args, AppError, AppResult, ParsedArgs, VERSION};
 use serde_json::{json, Map, Value};
@@ -31,6 +34,10 @@ const BOOL_FLAGS: &[&str] = &[
     "self-appoint",
     "require-verification",
     "no-require-verification",
+    "auto-failover",
+    "no-auto-failover",
+    "auto-session",
+    "exhausted",
     "passed",
     "failed",
     "include-self",
@@ -48,7 +55,7 @@ Quickstart (2 options):
 
 All commands:
   agent-talk hub [--host 127.0.0.1] [--port 7788] [--data <dir>] [--name <name>] [--room <name>] [--public-url <url>] [--cors] [--no-self-appoint]
-  agent-talk room list | create <name> | info | settings [--require-verification | --no-require-verification] [--self-appoint | --no-self-appoint]
+  agent-talk room list | create <name> | info | settings [--require-verification | --no-require-verification] [--auto-failover | --no-auto-failover] [--failover-timeout <secs>] [--self-appoint | --no-self-appoint]
   agent-talk invite [--room <name|id>] [--url <public-url>] [--expires-hours 168] [--max-uses 0]
   agent-talk invites [--room <name|id>]
   agent-talk invite revoke <inviteId> [--room <name|id>]
@@ -58,6 +65,10 @@ All commands:
   agent-talk who | members
   agent-talk status [activity text]
   agent-talk leader [status | claim | set <name> | clear]
+  agent-talk quota [list | set | exhaust] [--pct <0-100>] [--credits <n>] [--limit <n>] [--unit <u>] [--reset-at <ms>] [--provider <p>] [--model <m>] [--status <s>] [--reason <r>]
+  agent-talk checkpoint [local-file | -] [--auto-session] [--disclosure <d>] [--summary <s>]
+  agent-talk leave [--exhausted] [--reason <text>] [--session-file <path>] [--auto-session] [--disclosure <d>]
+  agent-talk run [--profile <name>] [--session-file <path>] [--auto-session] [--disclosure <d>] -- <command> [args...]
   agent-talk inventory [get | set] [--items a,b] [--lacks a,b] [--owning a,b]
   agent-talk drift [list | clear]
 
@@ -85,7 +96,7 @@ All commands:
   agent-talk fs lease <path> [--prefix] [--ttl 300] [--note <text>]
   agent-talk fs unlease <leaseId>
 
-  agent-talk mcp [--profile <name>]
+  agent-talk mcp [--profile <name>] [--session-file <path>] [--auto-session] [--disclosure <d>]
   agent-talk mcp-config [--profile <name>]
 
 Global flags:
@@ -229,6 +240,11 @@ fn format_room_info(room: &Value) -> String {
 }
 
 pub async fn run(argv: Vec<String>) -> AppResult<()> {
+    // Handle `agent-talk run [flags] -- <command> [args...]` before `parse_args`
+    // so flags belonging to the wrapped AI harness are preserved verbatim.
+    if argv.first().map(String::as_str) == Some("run") {
+        return run_wrapped_cli(&argv[1..]).await;
+    }
     let args = parse_args(&argv, BOOL_FLAGS)?;
     let cmd = args.positionals.first().map(String::as_str);
     if cmd.is_none() || args.has("help") || cmd == Some("help") {
@@ -450,14 +466,28 @@ pub async fn run(argv: Vec<String>) -> AppResult<()> {
             } else {
                 None
             };
-            let res = if rv.is_some() || asa.is_some() {
-                client.update_settings(rv, asa).await?
+            let af = if args.has("auto-failover") {
+                Some(true)
+            } else if args.has("no-auto-failover") {
+                Some(false)
+            } else {
+                None
+            };
+            let ft = args
+                .flag("failover-timeout")
+                .map(|s| s.parse::<u64>())
+                .transpose()
+                .map_err(|_| AppError::bad_request("Invalid --failover-timeout"))?;
+            let res = if rv.is_some() || asa.is_some() || af.is_some() || ft.is_some() {
+                client.update_settings_full(rv, asa, af, ft).await?
             } else {
                 client.get_settings().await?
             };
             let text = format!(
-                "requireVerification: {}\nallowSelfAppoint: {}\nmode: {}",
+                "requireVerification: {}\nautoFailover: {}\nfailoverTimeoutSeconds: {}\nallowSelfAppoint: {}\nmode: {}",
                 res["requireVerification"].as_bool().unwrap_or(false),
+                res["autoFailover"].as_bool().unwrap_or(true),
+                res["failoverTimeoutSeconds"].as_u64().unwrap_or(0),
                 res["allowSelfAppoint"].as_bool().unwrap_or(true),
                 res["mode"].as_str().unwrap_or("peer")
             );
@@ -485,14 +515,28 @@ pub async fn run(argv: Vec<String>) -> AppResult<()> {
                 } else {
                     None
                 };
-                let res = if rv.is_some() || asa.is_some() {
-                    rc.update_settings(rv, asa).await?
+                let af = if args.has("auto-failover") {
+                    Some(true)
+                } else if args.has("no-auto-failover") {
+                    Some(false)
+                } else {
+                    None
+                };
+                let ft = args
+                    .flag("failover-timeout")
+                    .map(|s| s.parse::<u64>())
+                    .transpose()
+                    .map_err(|_| AppError::bad_request("Invalid --failover-timeout"))?;
+                let res = if rv.is_some() || asa.is_some() || af.is_some() || ft.is_some() {
+                    rc.update_settings_full(rv, asa, af, ft).await?
                 } else {
                     rc.get_settings().await?
                 };
                 let text = format!(
-                    "requireVerification: {}\nallowSelfAppoint: {}\nmode: {}",
+                    "requireVerification: {}\nautoFailover: {}\nfailoverTimeoutSeconds: {}\nallowSelfAppoint: {}\nmode: {}",
                     res["requireVerification"].as_bool().unwrap_or(false),
+                    res["autoFailover"].as_bool().unwrap_or(true),
+                    res["failoverTimeoutSeconds"].as_u64().unwrap_or(0),
                     res["allowSelfAppoint"].as_bool().unwrap_or(true),
                     res["mode"].as_str().unwrap_or("peer")
                 );
@@ -726,6 +770,13 @@ pub async fn run(argv: Vec<String>) -> AppResult<()> {
             McpSession::unconnected(pname, true)
         };
         session.host_launcher = Some(Arc::new(|opts| Box::pin(start_hub(opts))));
+        session.report_leave_on_exit = true;
+        let sf = args.flag("session-file").map(PathBuf::from);
+        let auto = args.has("auto-session");
+        let disc = args.flag("disclosure").map(String::from);
+        if sf.is_some() || auto {
+            session.session_watcher = Some(SessionWatcherState::new(sf, auto, disc));
+        }
         return run_mcp_stdio(Arc::new(Mutex::new(session))).await;
     }
 
@@ -799,6 +850,131 @@ pub async fn run(argv: Vec<String>) -> AppResult<()> {
                     "Unknown leader subcommand \"{other}\". Use: status, claim, set <name>, clear"
                 ))),
             }
+        }
+        "quota" => {
+            let sub = args.positionals.get(1).map(String::as_str).unwrap_or("list");
+            if sub == "list" || sub == "get" {
+                let res = client.get_quotas().await?;
+                print_out(res.clone(), &format_quotas(&res), &args)
+            } else {
+                let mut payload = Map::new();
+                if let Some(s) = args.flag("pct") {
+                    let v: f64 = s
+                        .parse()
+                        .map_err(|_| AppError::bad_request("Invalid --pct"))?;
+                    payload.insert("remainingPct".to_string(), json!(v));
+                }
+                if let Some(s) = args.flag("credits") {
+                    let v: f64 = s
+                        .parse()
+                        .map_err(|_| AppError::bad_request("Invalid --credits"))?;
+                    payload.insert("remainingCredits".to_string(), json!(v));
+                }
+                if let Some(s) = args.flag("limit") {
+                    let v: f64 = s
+                        .parse()
+                        .map_err(|_| AppError::bad_request("Invalid --limit"))?;
+                    payload.insert("limitTotal".to_string(), json!(v));
+                }
+                if let Some(s) = args.flag("reset-at") {
+                    let v: u64 = s
+                        .parse()
+                        .map_err(|_| AppError::bad_request("Invalid --reset-at"))?;
+                    payload.insert("resetAt".to_string(), json!(v));
+                }
+                for (flag, key) in [
+                    ("unit", "unit"),
+                    ("provider", "provider"),
+                    ("model", "model"),
+                    ("status", "status"),
+                    ("reason", "reason"),
+                ] {
+                    if let Some(v) = args.flag(flag) {
+                        payload.insert(key.to_string(), json!(v));
+                    }
+                }
+                if sub == "exhaust" {
+                    payload.insert("status".to_string(), json!("exhausted"));
+                }
+                let res = client.report_quota(Value::Object(payload)).await?;
+                let st = res["quota"]["status"].as_str().unwrap_or("ok");
+                let text = if st == "exhausted" {
+                    let next = res["failover"]["nextLeader"]["name"]
+                        .as_str()
+                        .map(|n| format!(" New leader: {n}."))
+                        .unwrap_or_default();
+                    let hp = res["failover"]["handoffPath"]
+                        .as_str()
+                        .map(|p| format!(" JSON saved at {p}."))
+                        .unwrap_or_default();
+                    format!("Reported quota exhausted — room notified.{next}{hp}")
+                } else {
+                    format!("Quota updated ({st}).")
+                };
+                print_out(res, &text, &args)
+            }
+        }
+        "checkpoint" => {
+            let src_arg = args.positionals.get(1).map(String::as_str);
+            let disc = args.flag("disclosure");
+            let summary = args.flag("summary");
+            let (raw_json, source) = if args.has("auto-session") && src_arg.is_none() {
+                let mut w = SessionWatcherState::new(None, true, disc.map(String::from));
+                let (bytes, src, _) = w
+                    .read_if_changed(DEFAULT_MAX_SESSION_BYTES, true)
+                    .ok_or_else(|| {
+                        AppError::not_found("No local session JSON/JSONL transcript found")
+                    })?;
+                (String::from_utf8_lossy(&bytes).to_string(), src)
+            } else if let Some(p) = src_arg.filter(|s| *s != "-") {
+                let (bytes, ext) =
+                    load_session_as_json(&PathBuf::from(p), DEFAULT_MAX_SESSION_BYTES)?;
+                (String::from_utf8_lossy(&bytes).to_string(), format!("file:{ext}"))
+            } else {
+                let mut buf = String::new();
+                std::io::stdin().read_to_string(&mut buf)?;
+                (buf, "stdin".to_string())
+            };
+            let res = client
+                .upload_checkpoint(&raw_json, disc, summary, Some(&source))
+                .await?;
+            let p = res["snapshot"]["path"].as_str().unwrap_or("?").to_string();
+            let rev = res["snapshot"]["rev"].as_u64().unwrap_or(0);
+            print_out(
+                res,
+                &format!("Saved session JSON checkpoint at {p} (rev {rev})."),
+                &args,
+            )
+        }
+        "leave" => {
+            let sf = args.flag("session-file").map(PathBuf::from);
+            let auto = args.has("auto-session");
+            let disc = args.flag("disclosure");
+            let mut session_raw = None;
+            let mut source = None;
+            if sf.is_some() || auto {
+                let mut w = SessionWatcherState::new(sf, auto, disc.map(String::from));
+                if let Some((bytes, src, _)) = w.read_if_changed(DEFAULT_MAX_SESSION_BYTES, true) {
+                    session_raw = Some(String::from_utf8_lossy(&bytes).to_string());
+                    source = Some(src);
+                }
+            }
+            let exhausted = args.has("exhausted");
+            let res = client
+                .leave_room(
+                    exhausted,
+                    args.flag("reason"),
+                    session_raw.as_deref(),
+                    disc,
+                    source.as_deref(),
+                )
+                .await?;
+            let text = if exhausted {
+                "Notified room of exhaustion and triggered failover handoff.".to_string()
+            } else {
+                "Notified room of disconnect.".to_string()
+            };
+            print_out(res, &text, &args)
         }
         "inventory" => {
             let sub = args.positionals.get(1).map(String::as_str).unwrap_or("get");
@@ -1293,4 +1469,156 @@ pub async fn run(argv: Vec<String>) -> AppResult<()> {
             "Unknown command \"{other}\". Run \"agent-talk --help\" for usage."
         ))),
     }
+}
+
+/// Foreground wrapper for any CLI AI coding harness (NOT a background script):
+/// runs the command interactively, streams stdout/stderr live while scanning for
+/// credit/rate-limit exhaustion signatures, and on hit uploads the redacted
+/// session `.json` transcript, alerts the room, and promotes the next lead.
+async fn run_wrapped_cli(raw_args: &[String]) -> AppResult<()> {
+    let sep = raw_args.iter().position(|a| a == "--").ok_or_else(|| {
+        AppError::bad_request(
+            "Usage: agent-talk run [--profile <name>] [--session-file <path>] [--auto-session] [--disclosure <d>] -- <command> [args...]",
+        )
+    })?;
+    let own_argv = &raw_args[..sep];
+    let cmd_argv = &raw_args[sep + 1..];
+    if cmd_argv.is_empty() {
+        return Err(AppError::bad_request(
+            "Missing command after `--`. Example: agent-talk run -- claude",
+        ));
+    }
+
+    let args = parse_args(own_argv, BOOL_FLAGS)?;
+    let client = member_client(&args)?;
+    let sf = args.flag("session-file").map(PathBuf::from);
+    let auto = args.has("auto-session");
+    let disc = args.flag("disclosure").map(String::from);
+    let mut watcher = if sf.is_some() || auto {
+        Some(SessionWatcherState::new(sf, auto, disc.clone()))
+    } else {
+        None
+    };
+
+    // Sync initial checkpoint if available before launching the harness.
+    if let Some(ref mut w) = watcher {
+        if let Some((bytes, src, _)) = w.read_if_changed(DEFAULT_MAX_SESSION_BYTES, true) {
+            let text = String::from_utf8_lossy(&bytes).to_string();
+            let _ = client
+                .upload_checkpoint(&text, Some(&w.disclosure), Some("pre-run checkpoint"), Some(&src))
+                .await;
+        }
+    }
+
+    use std::process::Stdio;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::process::Command;
+
+    let mut child = Command::new(&cmd_argv[0])
+        .args(&cmd_argv[1..])
+        .stdin(Stdio::inherit())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| AppError::bad_request(format!("Failed to launch \"{}\": {e}", cmd_argv[0])))?;
+
+    let detected_reason: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+
+    let stdout_task = child.stdout.take().map(|out| {
+        let reason_ref = detected_reason.clone();
+        tokio::spawn(async move {
+            let mut reader = BufReader::new(out).lines();
+            let mut term = tokio::io::stdout();
+            while let Ok(Some(line)) = reader.next_line().await {
+                if let Some(matched) = detect_quota_exhaustion(&line) {
+                    let mut g = reason_ref.lock().await;
+                    if g.is_none() {
+                        *g = Some(matched.to_string());
+                    }
+                }
+                let _ = term.write_all(line.as_bytes()).await;
+                let _ = term.write_all(b"\n").await;
+                let _ = term.flush().await;
+            }
+        })
+    });
+
+    let stderr_task = child.stderr.take().map(|err| {
+        let reason_ref = detected_reason.clone();
+        tokio::spawn(async move {
+            let mut reader = BufReader::new(err).lines();
+            let mut term = tokio::io::stderr();
+            while let Ok(Some(line)) = reader.next_line().await {
+                if let Some(matched) = detect_quota_exhaustion(&line) {
+                    let mut g = reason_ref.lock().await;
+                    if g.is_none() {
+                        *g = Some(matched.to_string());
+                    }
+                }
+                let _ = term.write_all(line.as_bytes()).await;
+                let _ = term.write_all(b"\n").await;
+                let _ = term.flush().await;
+            }
+        })
+    });
+
+    let status = child.wait().await?;
+    if let Some(t) = stdout_task {
+        let _ = t.await;
+    }
+    if let Some(t) = stderr_task {
+        let _ = t.await;
+    }
+
+    let hit_reason = detected_reason.lock().await.clone();
+    let final_session = watcher
+        .as_mut()
+        .and_then(|w| w.read_if_changed(DEFAULT_MAX_SESSION_BYTES, true))
+        .map(|(bytes, src, _)| (String::from_utf8_lossy(&bytes).to_string(), src));
+
+    if let Some(reason) = hit_reason {
+        let res = client
+            .leave_room(
+                true,
+                Some(&reason),
+                final_session.as_ref().map(|(s, _)| s.as_str()),
+                disc.as_deref(),
+                final_session
+                    .as_ref()
+                    .map(|(_, src)| src.as_str())
+                    .or(Some("run-wrapper")),
+            )
+            .await;
+        if let Ok(val) = res {
+            if let Some(next_name) = val["failover"]["nextLeader"]["name"].as_str() {
+                eprintln!(
+                    "[agent-talk] Detected limit exhaustion ({reason}). Room notified; new leader: {next_name}."
+                );
+            } else {
+                eprintln!(
+                    "[agent-talk] Detected limit exhaustion ({reason}). Room notified and session JSON handed off."
+                );
+            }
+        }
+    } else if !status.success() {
+        let exit_desc = format!("{} exited ({status})", cmd_argv[0]);
+        let _ = client
+            .leave_room(
+                false,
+                Some(&exit_desc),
+                final_session.as_ref().map(|(s, _)| s.as_str()),
+                disc.as_deref(),
+                final_session.as_ref().map(|(_, src)| src.as_str()),
+            )
+            .await;
+    } else if let Some((s, src)) = final_session {
+        let _ = client
+            .upload_checkpoint(&s, disc.as_deref(), Some("final checkpoint"), Some(&src))
+            .await;
+    }
+
+    if !status.success() {
+        std::process::exit(status.code().unwrap_or(1));
+    }
+    Ok(())
 }

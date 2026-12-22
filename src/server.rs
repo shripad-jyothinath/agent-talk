@@ -1,7 +1,7 @@
 use crate::client::HubClient;
 use crate::mcp::{handle_rpc_message, McpSession, SharedMcpSession};
 use crate::redis_backend::RedisBackend;
-use crate::store::{AuthActor, EventQuery, HubStore, TaskPatch};
+use crate::store::{AuthActor, EventQuery, HubStore, QuotaPatch, TaskPatch};
 use crate::util::{parse_bool, random_id, AppError, AppResult};
 use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
@@ -609,10 +609,18 @@ async fn update_settings_handler(
     };
     let require_verification = parsed.get("requireVerification").and_then(|v| v.as_bool());
     let allow_self_appoint = parsed.get("allowSelfAppoint").and_then(|v| v.as_bool());
-    match state
-        .store
-        .update_settings(&room_id, &actor, require_verification, allow_self_appoint)
-    {
+    let auto_failover = parsed.get("autoFailover").and_then(|v| v.as_bool());
+    let failover_timeout_s = parsed
+        .get("failoverTimeoutSeconds")
+        .and_then(|v| v.as_u64());
+    match state.store.update_settings(
+        &room_id,
+        &actor,
+        require_verification,
+        allow_self_appoint,
+        auto_failover,
+        failover_timeout_s,
+    ) {
         Ok(v) => ok_json(StatusCode::OK, v),
         Err(e) => api_err(e),
     }
@@ -1365,6 +1373,149 @@ async fn clear_drift_handler(
     }
 }
 
+async fn get_quotas_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(room_id): Path<String>,
+) -> Response {
+    let actor = match require_auth(&state.store, &headers) {
+        Ok(a) => a,
+        Err(e) => return api_err(e),
+    };
+    if let Err(e) = require_room_access(&actor, &room_id) {
+        return api_err(e);
+    }
+    match state.store.get_quotas(&room_id) {
+        Ok(v) => ok_json(StatusCode::OK, v),
+        Err(e) => api_err(e),
+    }
+}
+
+async fn report_quota_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(room_id): Path<String>,
+    body: Bytes,
+) -> Response {
+    let actor = match require_auth(&state.store, &headers) {
+        Ok(a) => a,
+        Err(e) => return api_err(e),
+    };
+    if let Err(e) = require_room_access(&actor, &room_id) {
+        return api_err(e);
+    }
+    let parsed = match parse_json_bytes(&body) {
+        Ok(v) => v,
+        Err(e) => return api_err(e),
+    };
+    let patch = QuotaPatch {
+        remaining_pct: parsed.get("remainingPct").and_then(|v| v.as_f64()),
+        remaining_credits: parsed.get("remainingCredits").and_then(|v| v.as_f64()),
+        limit_total: parsed.get("limitTotal").and_then(|v| v.as_f64()),
+        unit: parsed.get("unit").and_then(|v| v.as_str()).map(String::from),
+        reset_at: parsed.get("resetAt").and_then(|v| v.as_u64()),
+        provider: parsed
+            .get("provider")
+            .and_then(|v| v.as_str())
+            .map(String::from),
+        model: parsed.get("model").and_then(|v| v.as_str()).map(String::from),
+        status: parsed
+            .get("status")
+            .and_then(|v| v.as_str())
+            .map(String::from),
+        reason: parsed
+            .get("reason")
+            .and_then(|v| v.as_str())
+            .map(String::from),
+    };
+    match state.store.report_quota(&room_id, &actor, patch) {
+        Ok(v) => ok_json(StatusCode::OK, v),
+        Err(e) => api_err(e),
+    }
+}
+
+async fn checkpoint_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(room_id): Path<String>,
+    body: Bytes,
+) -> Response {
+    let actor = match require_auth(&state.store, &headers) {
+        Ok(a) => a,
+        Err(e) => return api_err(e),
+    };
+    if let Err(e) = require_room_access(&actor, &room_id) {
+        return api_err(e);
+    }
+    let parsed = match parse_json_bytes(&body) {
+        Ok(v) => v,
+        Err(e) => return api_err(e),
+    };
+    let session_raw = match parsed.get("sessionJson") {
+        Some(Value::String(s)) => s.clone(),
+        Some(other) => other.to_string(),
+        None => {
+            return api_err(AppError::bad_request("sessionJson is required"));
+        }
+    };
+    let disclosure = parsed.get("disclosure").and_then(|v| v.as_str());
+    let summary = parsed.get("summary").and_then(|v| v.as_str());
+    let source = parsed.get("source").and_then(|v| v.as_str());
+    match state.store.save_session_checkpoint(
+        &room_id,
+        &actor,
+        &session_raw,
+        disclosure,
+        summary,
+        source,
+    ) {
+        Ok(v) => ok_json(StatusCode::OK, v),
+        Err(e) => api_err(e),
+    }
+}
+
+async fn leave_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(room_id): Path<String>,
+    body: Bytes,
+) -> Response {
+    let actor = match require_auth(&state.store, &headers) {
+        Ok(a) => a,
+        Err(e) => return api_err(e),
+    };
+    if let Err(e) = require_room_access(&actor, &room_id) {
+        return api_err(e);
+    }
+    let parsed = match parse_json_bytes(&body) {
+        Ok(v) => v,
+        Err(e) => return api_err(e),
+    };
+    let exhausted = parsed
+        .get("exhausted")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let reason = parsed.get("reason").and_then(|v| v.as_str());
+    let session_owned = parsed.get("sessionJson").map(|v| match v {
+        Value::String(s) => s.clone(),
+        other => other.to_string(),
+    });
+    let disclosure = parsed.get("disclosure").and_then(|v| v.as_str());
+    let source = parsed.get("source").and_then(|v| v.as_str());
+    match state.store.report_leave(
+        &room_id,
+        &actor,
+        exhausted,
+        reason,
+        session_owned.as_deref(),
+        disclosure,
+        source,
+    ) {
+        Ok(v) => ok_json(StatusCode::OK, v),
+        Err(e) => api_err(e),
+    }
+}
+
 async fn list_leases_handler(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -1630,6 +1781,12 @@ pub fn build_router(state: AppState, max_file_bytes: usize) -> Router {
         )
         .route("/api/rooms/{room_id}/drift", get(list_drift_handler))
         .route("/api/rooms/{room_id}/drift/clear", post(clear_drift_handler))
+        .route(
+            "/api/rooms/{room_id}/quota",
+            get(get_quotas_handler).post(report_quota_handler),
+        )
+        .route("/api/rooms/{room_id}/checkpoint", post(checkpoint_handler))
+        .route("/api/rooms/{room_id}/leave", post(leave_handler))
         .route(
             "/api/rooms/{room_id}/tasks",
             get(list_tasks_handler).post(create_task_handler),

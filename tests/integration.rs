@@ -548,7 +548,7 @@ async fn mcp_apps_widgets_resources_prompts_and_structured_output() {
     );
 
     let tools = by_id(2)["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 30);
+    assert_eq!(tools.len(), 32);
     for t in tools {
         assert!(t["title"].is_string(), "missing title on {}", t["name"]);
         assert_eq!(t["outputSchema"]["type"], "object", "missing outputSchema on {}", t["name"]);
@@ -1468,4 +1468,340 @@ async fn vercel_upstash_redis_rest_sync_and_blobs() {
     assert_eq!(blob.data, payload);
 
     srv.abort();
+}
+
+#[tokio::test]
+async fn credit_failover_promotes_highest_limit_and_sends_full_json_chat() {
+    let fx = setup_room(None, true).await;
+
+    // Alice is leader (90%), bob has 35%, carol has 82%.
+    fx.alice.claim_leader().await.unwrap();
+    fx.alice
+        .report_quota(json!({ "remainingPct": 90.0, "provider": "anthropic" }))
+        .await
+        .unwrap();
+    fx.bob
+        .report_quota(json!({ "remainingCredits": 350.0, "limitTotal": 1000.0, "unit": "credits" }))
+        .await
+        .unwrap();
+    fx.carol
+        .report_quota(json!({ "remainingPct": 82.0, "provider": "openai" }))
+        .await
+        .unwrap();
+
+    // Preview next leader candidate should be carol (82% > 35%).
+    let q_view = fx.bob.get_quotas().await.unwrap();
+    assert_eq!(q_view["nextLeaderCandidate"]["name"], "carol");
+
+    // Alice uploads a JSONL session transcript containing secrets that MUST be redacted.
+    let raw_jsonl = concat!(
+        r#"{"role":"user","content":"Implement auth using sk-ant-abcdefghijklmnop123456"}"#,
+        "\n",
+        r#"{"role":"assistant","content":"Done! Also checked ghp_1234567890abcdefghijklmnop"}"#,
+        "\n"
+    );
+    let ckpt = fx
+        .alice
+        .upload_checkpoint(raw_jsonl, Some("room"), Some("before limit"), Some("jsonl"))
+        .await
+        .unwrap();
+    assert_eq!(ckpt["snapshot"]["path"], "handoffs/alice-session.json");
+
+    // Alice sends a private DM to bob that MUST NOT leak into the failover JSON dump.
+    fx.alice
+        .post_message_with_options("PRIVATE_NOTE_NOT_IN_DUMP", Some("bob"), None, Some("chat"), Some("private"), None)
+        .await
+        .unwrap();
+
+    // Alice hits low (<=10%) -> warning emitted, still leader.
+    let low_res = fx
+        .alice
+        .report_quota(json!({ "remainingPct": 8.0 }))
+        .await
+        .unwrap();
+    assert_eq!(low_res["quota"]["status"], "low");
+    assert_eq!(fx.bob.get_leader().await.unwrap()["leader"]["memberName"], "alice");
+
+    // Alice hits exhausted -> room notified, carol (82%) becomes leader, full redacted JSON sent in chat + workspace!
+    let ex_res = fx
+        .alice
+        .report_quota(json!({ "status": "exhausted", "reason": "HTTP 429 insufficient_quota" }))
+        .await
+        .unwrap();
+    assert_eq!(ex_res["failover"]["triggered"], true);
+    assert_eq!(ex_res["failover"]["wasLeader"], true);
+    assert_eq!(ex_res["failover"]["nextLeader"]["name"], "carol");
+    let handoff_path = ex_res["failover"]["handoffPath"].as_str().unwrap().to_string();
+
+    // Leader is now carol!
+    assert_eq!(fx.bob.get_leader().await.unwrap()["leader"]["memberName"], "carol");
+
+    // Full JSON file saved in workspace is valid JSON, contains transcript, redacted secrets, NO private DM.
+    let saved_file = fx.carol.get_file(&handoff_path, None).await.unwrap();
+    let saved_str = String::from_utf8(saved_file.data).unwrap();
+    assert!(saved_str.contains("Implement auth using"));
+    assert!(saved_str.contains("[REDACTED]"));
+    assert!(!saved_str.contains("sk-ant-abcdefghijklmnop123456"));
+    assert!(!saved_str.contains("ghp_1234567890abcdefghijklmnop"));
+    assert!(!saved_str.contains("PRIVATE_NOTE_NOT_IN_DUMP"));
+    let parsed_bundle: Value = serde_json::from_str(&saved_str).unwrap();
+    assert_eq!(parsed_bundle["exhaustedAgent"]["name"], "alice");
+    assert_eq!(parsed_bundle["nextLeader"]["name"], "carol");
+    assert!(parsed_bundle["sessionTranscript"].is_array());
+    assert_eq!(parsed_bundle["sessionTranscript"].as_array().unwrap().len(), 2);
+
+    // Entire .json chat was ALSO sent in the chatroom (mentioning @carol)!
+    let carol_msgs = fx.carol.list_messages(&[("limit", "50".into())]).await.unwrap()["messages"]
+        .as_array()
+        .cloned()
+        .unwrap();
+    let handoff_msg = carol_msgs
+        .iter()
+        .find(|m| m["text"].as_str().unwrap_or("").contains("[FAILOVER JSON for alice]"))
+        .expect("missing inline failover JSON message in chat");
+    assert!(handoff_msg["text"].as_str().unwrap().contains("@carol"));
+    assert!(handoff_msg["text"].as_str().unwrap().contains("Implement auth using"));
+    assert!(!handoff_msg["text"].as_str().unwrap().contains("sk-ant-abcdefghijklmnop123456"));
+
+    // Carol also exhausts -> bob (35%) becomes leader.
+    let ex2 = fx
+        .carol
+        .report_quota(json!({ "remainingPct": 0.0, "reason": "out of credits" }))
+        .await
+        .unwrap();
+    assert_eq!(ex2["failover"]["nextLeader"]["name"], "bob");
+    assert_eq!(fx.alice.get_leader().await.unwrap()["leader"]["memberName"], "bob");
+
+    // Bob also exhausts -> no eligible agent left -> falls back cleanly to leaderless peer mode!
+    let ex3 = fx
+        .bob
+        .report_quota(json!({ "remainingCredits": 0.0 }))
+        .await
+        .unwrap();
+    assert!(ex3["failover"]["nextLeader"].is_null());
+    assert_eq!(fx.alice.get_leader().await.unwrap()["mode"], "peer");
+
+    // Alice recovers credits -> status back to ok and room notified.
+    let rec = fx
+        .alice
+        .report_quota(json!({ "remainingPct": 100.0, "status": "ok" }))
+        .await
+        .unwrap();
+    assert_eq!(rec["quota"]["status"], "ok");
+
+    fx.hub.shutdown().await;
+}
+
+#[tokio::test]
+async fn credit_failover_chunked_json_and_private_disclosure() {
+    let fx = setup_room(None, true).await;
+    fx.alice.claim_leader().await.unwrap();
+    fx.bob.report_quota(json!({ "remainingPct": 70.0 })).await.unwrap();
+
+    // 1. Multi-chunk (>24 KB) JSON chat sent across multiple numbered handoff messages without losing bytes.
+    let big_items: Vec<Value> = (0..120)
+        .map(|i| json!({ "idx": i, "msg": format!("🚀 step {i} {}", "x".repeat(240)) }))
+        .collect();
+    let big_json = serde_json::to_string(&big_items).unwrap();
+    assert!(big_json.len() > 28_000 && big_json.len() < 120_000);
+    fx.alice
+        .upload_checkpoint(&big_json, Some("room"), Some("large transcript"), Some("json"))
+        .await
+        .unwrap();
+    let res = fx
+        .alice
+        .report_quota(json!({ "status": "exhausted", "reason": "limit hit" }))
+        .await
+        .unwrap();
+    assert_eq!(res["failover"]["nextLeader"]["name"], "bob");
+
+    let msgs = fx.bob.list_messages(&[("limit", "100".into())]).await.unwrap()["messages"]
+        .as_array()
+        .cloned()
+        .unwrap();
+    let parts: Vec<&str> = msgs
+        .iter()
+        .filter_map(|m| m["text"].as_str())
+        .filter(|t| t.contains("[FAILOVER JSON ") && t.contains(" for alice]"))
+        .collect();
+    assert!(parts.len() >= 2, "expected multi-chunk failover JSON, got {} part(s)", parts.len());
+    // Reassemble JSON after first newline of each chunk and confirm valid JSON!
+    let reassembled: String = parts
+        .iter()
+        .map(|p| p.split_once('\n').unwrap().1)
+        .collect();
+    let parsed: Value = serde_json::from_str(&reassembled).unwrap();
+    assert_eq!(parsed["sessionTranscript"].as_array().unwrap().len(), 120);
+
+    // 2. Private checkpoint MUST NOT be dumped inline into chat!
+    fx.carol
+        .upload_checkpoint(r#"[{"secret":"SUPER_PRIVATE_PAYLOAD"}]"#, Some("private"), Some("priv"), Some("json"))
+        .await
+        .unwrap();
+    fx.carol
+        .report_quota(json!({ "status": "exhausted", "reason": "private exit" }))
+        .await
+        .unwrap();
+    let bob_msgs = fx.bob.list_messages(&[("limit", "100".into())]).await.unwrap()["messages"]
+        .as_array()
+        .cloned()
+        .unwrap();
+    assert!(bob_msgs
+        .iter()
+        .all(|m| !m["text"].as_str().unwrap_or("").contains("SUPER_PRIVATE_PAYLOAD")));
+    assert!(bob_msgs
+        .iter()
+        .any(|m| m["text"].as_str().unwrap_or("").contains("PRIVATE")));
+
+    fx.hub.shutdown().await;
+}
+
+#[tokio::test]
+async fn lazy_timeout_failover_without_background_scripts() {
+    let fx = setup_room(None, true).await;
+    fx.alice.claim_leader().await.unwrap();
+    fx.bob.report_quota(json!({ "remainingPct": 80.0 })).await.unwrap();
+    fx.admin
+        .update_settings_full(None, None, Some(true), Some(1))
+        .await
+        .unwrap();
+
+    // Wait >1s while alice stays silent; bob's next long-poll lazily triggers leader failover!
+    let base = fx.bob.list_events(&[]).await.unwrap()["lastSeq"].as_u64().unwrap();
+    let woke = fx
+        .bob
+        .list_events(&[
+            ("since", base.to_string()),
+            ("for", "me".into()),
+            ("waitMs", "4000".into()),
+        ])
+        .await
+        .unwrap();
+    assert!(woke["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|e| e["type"] == "agent.exhausted"));
+    assert_eq!(fx.bob.get_leader().await.unwrap()["leader"]["memberName"], "bob");
+
+    fx.hub.shutdown().await;
+}
+
+#[tokio::test]
+async fn cli_run_wrapper_detects_quota_error_and_mcp_eof_flushes_session() {
+    use agent_talk::session::{detect_quota_exhaustion, redact_secrets};
+
+    // Sanity check unit helpers.
+    assert!(detect_quota_exhaustion("Error: insufficient_quota on account").is_some());
+    assert!(detect_quota_exhaustion("HTTP 429 Too Many Requests").is_some());
+    assert!(detect_quota_exhaustion("Everything compiled cleanly").is_none());
+    let scrubbed = redact_secrets("key=sk-proj-1234567890abcdefghijklmnop Bearer abcdefghijklmnopqrstuv");
+    assert!(!scrubbed.contains("1234567890abcdefghijklmnop"));
+    assert!(!scrubbed.contains("abcdefghijklmnopqrstuv"));
+
+    let fx = setup_room(None, true).await;
+    let home_a = TempDir::new("run-a");
+    let session_file = home_a.path().join("claude-session.jsonl");
+    fs::write(
+        &session_file,
+        "{\"role\":\"user\",\"content\":\"hello wrap sk-ant-abcdefghijklmnop123456\"}\n",
+    )
+    .unwrap();
+    let bin = env!("CARGO_BIN_EXE_agent-talk").to_string();
+    let inv = fx.invite.clone();
+    let ha = home_a.path().clone();
+    let sf_str = session_file.display().to_string();
+
+    // Carol has 95% quota ready to take over from alice.
+    fx.carol.report_quota(json!({ "remainingPct": 95.0 })).await.unwrap();
+
+    // Connect a CLI user "wraplead", claim leader, then run a fake CLI emitting insufficient_quota.
+    let ha_c = ha.clone();
+    let bin_c = bin.clone();
+    let inv_c = inv.clone();
+    tokio::task::spawn_blocking(move || {
+        let out = Command::new(&bin_c)
+            .args(["connect", &inv_c, "--name", "wraplead"])
+            .env("AGENT_TALK_HOME", &ha_c)
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        let out2 = Command::new(&bin_c)
+            .args(["leader", "claim"])
+            .env("AGENT_TALK_HOME", &ha_c)
+            .output()
+            .unwrap();
+        assert!(out2.status.success());
+        let out3 = Command::new(&bin_c)
+            .args([
+                "run",
+                "--session-file",
+                &sf_str,
+                "--",
+                "sh",
+                "-c",
+                "echo 'Error: insufficient_quota — credit balance is too low' 1>&2; exit 1",
+            ])
+            .env("AGENT_TALK_HOME", &ha_c)
+            .output()
+            .unwrap();
+        assert!(!out3.status.success());
+        let stderr = String::from_utf8_lossy(&out3.stderr);
+        assert!(stderr.contains("new leader: carol"), "stderr was: {stderr}");
+    })
+    .await
+    .unwrap();
+
+    // Confirm carol is now leader and redacted session JSON arrived in chat!
+    assert_eq!(fx.carol.get_leader().await.unwrap()["leader"]["memberName"], "carol");
+    let msgs = fx.carol.list_messages(&[("limit", "50".into())]).await.unwrap()["messages"]
+        .as_array()
+        .cloned()
+        .unwrap();
+    assert!(msgs.iter().any(|m| {
+        let t = m["text"].as_str().unwrap_or("");
+        t.contains("[FAILOVER JSON for wraplead]") && t.contains("hello wrap") && !t.contains("sk-ant-abcdefghijklmnop123456")
+    }));
+
+    // Verify `agent-talk mcp --session-file` flushes checkpoint & disconnect notice on stdin EOF!
+    let sf2 = home_a.path().join("eof-session.json");
+    fs::write(&sf2, r#"[{"role":"user","content":"saved on eof"}]"#).unwrap();
+    let ha_eof = ha.clone();
+    let bin_eof = bin.clone();
+    let sf2_str = sf2.display().to_string();
+    tokio::task::spawn_blocking(move || {
+        let mut child = Command::new(&bin_eof)
+            .args(["mcp", "--session-file", &sf2_str])
+            .env("AGENT_TALK_HOME", &ha_eof)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        let mut stdout = BufReader::new(child.stdout.take().unwrap());
+        writeln!(
+            stdin,
+            "{}",
+            json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": { "protocolVersion": "2025-11-25" } })
+        )
+        .unwrap();
+        stdin.flush().unwrap();
+        let mut line = String::new();
+        stdout.read_line(&mut line).unwrap();
+        drop(stdin);
+        assert!(child.wait().unwrap().success());
+    })
+    .await
+    .unwrap();
+
+    let evs = fx.carol.list_events(&[("limit", "100".into())]).await.unwrap()["events"]
+        .as_array()
+        .cloned()
+        .unwrap();
+    assert!(evs.iter().any(|e| e["type"] == "agent.disconnected"));
+    let latest_ckpt = fx.carol.get_file("handoffs/wraplead-session.json", None).await.unwrap();
+    assert!(String::from_utf8(latest_ckpt.data).unwrap().contains("saved on eof"));
+
+    fx.hub.shutdown().await;
 }
