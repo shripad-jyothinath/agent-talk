@@ -1,5 +1,7 @@
 /target
 .agent-talk/
 .commandcode/
+/video/
+/.licenses/
 *.log
 .env
